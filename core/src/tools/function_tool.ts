@@ -97,8 +97,11 @@ export type ToolOptions<TParameters extends ToolInputParameters> = {
   name?: string;
   description: string;
   parameters?: TParameters;
-  /** Optional schema describing the tool's return value. */
-  response?: SchemaLike;
+  /**
+   * Optional schema describing the tool's return value. `null`, `z.null()`,
+   * `z.void()`, and `z.undefined()` declare `{type: Type.NULL}`.
+   */
+  response?: SchemaLike | null;
   execute: ToolExecuteFunction<TParameters>;
   isLongRunning?: boolean;
   /** Optional JSON-serializable key-value metadata associated with the tool. */
@@ -146,15 +149,20 @@ function toSchema<TParameters extends ToolInputParameters>(
   return parameters;
 }
 
-function toResponseSchema(response: SchemaLike): Schema {
+function toResponseSchema(response: SchemaLike | null): Schema {
+  if (response === null || isZodVoidOrUndefined(response)) {
+    const description =
+      response === null
+        ? undefined
+        : getZodVoidOrUndefinedDescription(response);
+    return description !== undefined
+      ? {type: Type.NULL, description}
+      : {type: Type.NULL};
+  }
   if (isZodObject(response)) {
     return zodObjectToSchema(response);
   }
   if (isZodSchema(response)) {
-    if (isZodVoidOrUndefined(response)) {
-      const description = getZodVoidOrUndefinedDescription(response);
-      return description ? {type: Type.NULL, description} : {type: Type.NULL};
-    }
     const jsonSchema = toJsonSchema(response);
     // `toGeminiSchema` carries the schema constraints (bounds, lengths,
     // patterns) at every depth, so nothing is restored here afterwards.
@@ -231,7 +239,7 @@ export class FunctionTool<
   // Typed input parameters.
   private readonly parameters?: TParameters;
   // Optional schema describing the tool's return value.
-  private readonly response?: SchemaLike;
+  private readonly response?: SchemaLike | null;
   // Whether the tool requires user confirmation before running.
   private readonly requireConfirmation: RequireConfirmation<TParameters>;
 
@@ -656,28 +664,30 @@ function resolveReturnSchema(
 ): Schema | undefined {
   const funcObj =
     typeof func === 'function' || isPlainRecord(func)
-      ? (func as {response?: SchemaLike | null; returnType?: string | null})
+      ? (func as {response?: unknown; returnType?: unknown})
       : undefined;
-  const responseCandidate =
-    funcObj?.response !== undefined
-      ? funcObj.response
-      : beforeParamSchema['response'];
-  if (responseCandidate === null) {
+  if (isZodSchema(funcObj?.response) || isPlainRecord(funcObj?.response)) {
+    return toResponseSchema(funcObj.response as SchemaLike);
+  }
+  const schemaResponse = beforeParamSchema['response'];
+  if (schemaResponse === null) {
     return {type: Type.NULL};
   }
-  if (responseCandidate !== undefined) {
-    return toResponseSchema(responseCandidate as SchemaLike);
+  if (isZodSchema(schemaResponse) || isPlainRecord(schemaResponse)) {
+    return toResponseSchema(schemaResponse as SchemaLike);
   }
-  const returnTypeCandidate =
-    funcObj?.returnType !== undefined
-      ? funcObj.returnType
-      : beforeParamSchema['returnType'];
-  if (returnTypeCandidate === null) {
-    return {type: Type.NULL};
-  }
-  if (typeof returnTypeCandidate === 'string') {
+  if (typeof funcObj?.returnType === 'string') {
     return {
-      type: SCHEMA_TYPE_MAP[returnTypeCandidate] ?? Type.TYPE_UNSPECIFIED,
+      type: SCHEMA_TYPE_MAP[funcObj.returnType] ?? Type.TYPE_UNSPECIFIED,
+    };
+  }
+  const schemaReturnType = beforeParamSchema['returnType'];
+  if (schemaReturnType === null) {
+    return {type: Type.NULL};
+  }
+  if (typeof schemaReturnType === 'string') {
+    return {
+      type: SCHEMA_TYPE_MAP[schemaReturnType] ?? Type.TYPE_UNSPECIFIED,
     };
   }
   if (typeof func === 'function') {
@@ -743,7 +753,9 @@ export function buildFunctionDeclarationForLangchain(
   const explicitRequired = Array.isArray(rawCopy['required'])
     ? (rawCopy['required'] as string[])
     : undefined;
-  delete rawCopy['required'];
+  if (explicitRequired !== undefined) {
+    delete rawCopy['required'];
+  }
   const wrapped = processParameterSchema(vertexai, {
     properties: rawCopy,
   });
