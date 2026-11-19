@@ -124,12 +124,12 @@ The ADK CLI commands (`run`, `web`, `api_server` / `api-server`, `deploy cloud_r
 
 - `--session-service-uri, --session_service_uri <string>`: Session service URI. Supported schemes include:
   - `memory://`: In-memory session service (`InMemorySessionService`).
-  - `agentengine://<agent_engine>`: Agent Engine sessions (`VertexAiSessionService`), supporting both short resource IDs (`agentengine://123`) with project and region from the environment or `.env`, and full resource names (`agentengine://projects/{project}/locations/{location}/reasoningEngines/{id}`).
+  - `agentengine://<agent-engine-id>`: Agent Engine sessions (`VertexAiSessionService`), supporting both short resource IDs (`agentengine://123`) with project and region from the environment or `.env`, and full resource names (`agentengine://projects/{project}/locations/{location}/reasoningEngines/{id}`).
 - `--artifact-service-uri, --artifact_service_uri <string>`: Artifact service URI (e.g. `gs://<bucket>` for Google Cloud Storage).
 - `--memory-service-uri, --memory_service_uri <string>`: Memory service URI. Supported schemes include:
   - `memory://`: In-memory memory service (`InMemoryMemoryService`).
-  - `rag://<rag_corpus_id>` or `rag://projects/{project}/locations/{location}/ragCorpora/{id}`: Vertex AI RAG memory service (`VertexAiRagMemoryService`).
-  - `agentengine://<agent_engine>`: Agent Engine memory bank (`VertexAiMemoryBankService`), supporting both short resource IDs (`agentengine://123`) with project and region from the environment or `.env`, and full resource names (`agentengine://projects/{project}/locations/{location}/reasoningEngines/{id}`).
+  - `rag://<rag-corpus-id>` or `rag://projects/{project}/locations/{location}/ragCorpora/{id}`: Vertex AI RAG memory service (`VertexAiRagMemoryService`).
+  - `agentengine://<agent-engine-id>`: Agent Engine memory bank (`VertexAiMemoryBankService`), supporting both short resource IDs (`agentengine://123`) with project and region from the environment or `.env`, and full resource names (`agentengine://projects/{project}/locations/{location}/reasoningEngines/{id}`).
 
 ### Reloading agents and serving them over A2A
 
@@ -139,10 +139,10 @@ The ADK CLI commands (`run`, `web`, `api_server` / `api-server`, `deploy cloud_r
 - A change to any other JavaScript or TypeScript file, such as a new agent or a helper that several agents share, reloads every agent.
 - A change to any other file is ignored.
 
-An agent that imports a file from the directory of another agent is not reloaded when that file changes. Keep shared code inside `<agents dir>` outside individual `<agents dir>/<name>/` subdirectories (for example, in `<agents dir>/shared/`), or restart the server. `adk run` with `--reload_agents` watches the one agent file that it runs and uses the new agent for the next turn.
+An agent that imports a file from the directory of another agent is not reloaded when that file changes. Keep shared code inside `<agents dir>` outside individual `<agents dir>/<name>/` subdirectories (for example, in `<agents dir>/shared/`), or restart the server. `adk run` with `--reload-agents` watches the one agent file that it runs and uses the new agent for the next turn.
 
 ```bash
-adk web path/to/agents --reload_agents
+adk web path/to/agents --reload-agents
 ```
 
 `adk web` and `adk api_server` accept `--a2a [boolean]` (default `false`). With the option, the server serves each agent that it loaded at startup over the Agent2Agent (A2A) protocol below `/a2a/<appName>`. `--a2a-auth-token, --a2a_auth_token <string>` sets a shared bearer token for these endpoints, and callers must send `Authorization: Bearer <token>`. The `ADK_A2A_AUTH_TOKEN` environment variable sets the same token when the option is absent. Without a token, the server serves the A2A endpoints without authentication.
@@ -152,7 +152,7 @@ export ADK_A2A_AUTH_TOKEN=<token>
 adk api_server path/to/agents --a2a
 ```
 
-`adk deploy cloud_run` accepts the same two options. `--a2a` starts the deployed server with `--a2a`. `--a2a_auth_token` reaches Cloud Run as the `ADK_A2A_AUTH_TOKEN` environment variable and is not written into the image. Without a token, the command prints a security warning, because the deployed A2A endpoints then accept every caller. `adk deploy cloud_run` also accepts `--allow-origins, --allow_origins <string>` to configure allowed CORS origins and `--log-level, --log_level <string>` (or `-v, --verbose`) to set the server and deployment log level. `adk deploy gke`, `adk deploy agent_engine`, and `adk deploy reasoning_engine` accept `--a2a`, which also starts the deployed server with `--a2a`. They do not accept `--a2a_auth_token`.
+`adk deploy cloud_run` accepts the same two options. `--a2a` starts the deployed server with `--a2a`. `--a2a-auth-token` reaches Cloud Run as the `ADK_A2A_AUTH_TOKEN` environment variable and is not written into the image. Without a token, the command prints a security warning, because the deployed A2A endpoints then accept every caller. `adk deploy cloud_run` also accepts `--allow-origins, --allow_origins <string>` to configure allowed CORS origins and `--log-level, --log_level <string>` (or `-v, --verbose`) to set the server and deployment log level. `adk deploy gke`, `adk deploy agent_engine`, and `adk deploy reasoning_engine` accept `--a2a`, which also starts the deployed server with `--a2a`. They do not accept `--a2a-auth-token`.
 
 ### Deploying to Google Kubernetes Engine (`adk deploy gke`)
 
@@ -162,8 +162,8 @@ adk api_server path/to/agents --a2a
 adk deploy gke path/to/agent \
   --project my-gcp-project \
   --region us-central1 \
-  --cluster_name my-gke-cluster \
-  --service_name support-agent
+  --cluster-name my-gke-cluster \
+  --service-name support-agent
 ```
 
 Key options (all accept both `--snake_case` and `--kebab-case` spellings):
@@ -245,7 +245,7 @@ const server = new AdkApiServer(options);
 
 `logToTmpFolder(options)` creates `<os.tmpdir()>/<subFolder>/<logFilePrefix>.<timestamp>.<pid>.log`, routes the global ADK logger to append to that file, and updates `<logFilePrefix>.latest.log` in the same folder as a symbolic link pointing to the newest log file. The default `subFolder` contains the current user name, so users who share a temp folder do not write to the same files. The process ID in the file name keeps two processes that start in the same second apart. The folder is created with mode `0o700` and the log file with mode `0o600`.
 
-On the CLI, `adk web`, `adk api_server` (`api-server`), `adk run`, `adk eval`, `adk deploy cloud_run` (`cloud-run`), `adk deploy agent_engine` (`agent-engine`), `adk deploy reasoning_engine` (`reasoning-engine`), and `adk deploy gke` accept `-v, --verbose` as a shorthand for `--log_level debug`. When both `-v` / `--verbose` and an explicit `--log-level` / `--log_level` option are passed in either order, the explicit `--log_level` value takes precedence.
+On the CLI, `adk web`, `adk api_server` (`api-server`), `adk run`, `adk eval`, `adk deploy cloud_run` (`cloud-run`), `adk deploy agent_engine` (`agent-engine`), `adk deploy reasoning_engine` (`reasoning-engine`), and `adk deploy gke` accept `-v, --verbose` as a shorthand for `--log-level debug`. When both `-v` / `--verbose` and an explicit `--log-level` / `--log_level` option are passed in either order, the explicit `--log-level` value takes precedence.
 
 ### Evaluation runner
 
@@ -281,11 +281,11 @@ On the CLI, `adk web`, `adk api_server` (`api-server`), `adk run`, `adk eval`, `
 adk eval path/to/agents/my_app my_eval_set:case_1,case_2
 
 export GOOGLE_CLOUD_PROJECT=my-project
-adk web --eval_storage_uri gs://my-bucket path/to/agents
-adk eval path/to/agents/my_app my_eval_set:case_1,case_2 --eval_storage_uri gs://my-bucket
+adk web --eval-storage-uri gs://my-bucket path/to/agents
+adk eval path/to/agents/my_app my_eval_set:case_1,case_2 --eval-storage-uri gs://my-bucket
 ```
 
-`adk eval` loads the target file or directory entry (`app`, `agent`, or `index` across `.js`, `.ts`, `.mjs`, `.cjs`, `.mts`, and `.cts`) through `AgentFile` — honoring `--compile [boolean]`, `--bundle [boolean]`, and `--file-type, --file_type <cjs|esm>` — and reads any exported `resetData` hook via `agentFile.getResetFunc()`. It accepts either existing eval set file paths or eval set IDs (mixing file paths and IDs in one invocation is rejected). Existing regular files take precedence over eval set IDs with the same name in the working directory; otherwise each eval set ID is read from the local agents directory (or from the bucket when `--eval_storage_uri` is set) and the command fails when an ID is not there. It saves the results to the configured eval results manager in both cases.
+`adk eval` loads the target file or directory entry (`app`, `agent`, or `index` across `.js`, `.ts`, `.mjs`, `.cjs`, `.mts`, and `.cts`) through `AgentFile` — honoring `--compile [boolean]`, `--bundle [boolean]`, and `--file-type, --file_type <cjs|esm>` — and reads any exported `resetData` hook via `agentFile.getResetFunc()`. It accepts either existing eval set file paths or eval set IDs (mixing file paths and IDs in one invocation is rejected). Existing regular files take precedence over eval set IDs with the same name in the working directory; otherwise each eval set ID is read from the local agents directory (or from the bucket when `--eval-storage-uri` is set) and the command fails when an ID is not there. It saves the results to the configured eval results manager in both cases.
 
 The bucket uses this layout:
 
@@ -367,7 +367,6 @@ const mapping = parseAndGetEvalsToRun([
 
 - `createEmptyState` only inspects `LlmAgent` instances whose `instruction` is a static `string`. Placeholders inside an `InstructionProvider` function are not extracted statically.
 - `loadDotenvForAgent`, `logToTmpFolder`, `setupAdkLogger`, `runEvals`, and the GCS eval managers use Node.js filesystem and process modules (`node:fs`, `node:os`, `node:path`) and are exported from the Node `@google/adk` entrypoint, not the browser bundle.
-- `getAgentGraph(rootAgent, highlightsPairs, true)` requires the Graphviz `dot` binary to be installed on `PATH` when rendering a PNG buffer.
 
 ## Related samples
 

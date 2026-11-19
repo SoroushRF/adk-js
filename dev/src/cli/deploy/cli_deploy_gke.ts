@@ -403,7 +403,7 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
       logger.info(
         `The service is only reachable from within the cluster. To access it locally, run:\n` +
           `  kubectl port-forward svc/${options.serviceName} ${options.port}:${GKE_SERVICE_PORT}\n` +
-          `To expose the service externally, add a Gateway or re-deploy with --service_type=LoadBalancer.`,
+          `To expose the service externally, add a Gateway or re-deploy with --service-type=LoadBalancer.`,
       );
     }
   } finally {
