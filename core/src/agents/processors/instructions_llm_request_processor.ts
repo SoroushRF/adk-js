@@ -11,7 +11,14 @@ import {injectSessionState} from '../instructions.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
 import {ReadonlyContext} from '../readonly_context.js';
+import {hasFunctionTools} from './agent_transfer_llm_request_processor.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
+
+/**
+ * Instruction appended when `outputSchema` uses the `set_model_response` tool.
+ */
+export const SET_MODEL_RESPONSE_INSTRUCTION =
+  'To output the final result, you must call the "set_model_response" function with the appropriate values. Do not output anything else.';
 
 export class InstructionsLlmRequestProcessor extends BaseLlmRequestProcessor {
   /**
@@ -66,12 +73,13 @@ export class InstructionsLlmRequestProcessor extends BaseLlmRequestProcessor {
     if (
       agent.outputSchema &&
       agent.mode !== 'task' &&
-      agent.tools?.length &&
+      !invocationContext.liveRequestQueue &&
+      !invocationContext.runConfig?.supportCfc &&
+      (hasFunctionTools(agent) ||
+        Object.keys(llmRequest.toolsDict).length > 0) &&
       !canUseOutputSchemaWithTools(agent.canonicalModel)
     ) {
-      appendInstructions(llmRequest, [
-        'To output the final result, you must call the "set_model_response" function with the appropriate values. Do not output anything else.',
-      ]);
+      appendInstructions(llmRequest, [SET_MODEL_RESPONSE_INSTRUCTION]);
     }
   }
 }
