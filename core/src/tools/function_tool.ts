@@ -478,6 +478,12 @@ const SCHEMA_TYPE_MAP: Readonly<Record<string, Type>> = {
   TYPE_UNSPECIFIED: Type.TYPE_UNSPECIFIED,
 };
 
+function lookupSchemaType(rawType: string): Type {
+  return Object.hasOwn(SCHEMA_TYPE_MAP, rawType)
+    ? SCHEMA_TYPE_MAP[rawType]
+    : Type.TYPE_UNSPECIFIED;
+}
+
 function annotateNullableFields(schema: Record<string, unknown>): void {
   const properties = schema['properties'];
   if (!isPlainRecord(properties)) {
@@ -612,7 +618,7 @@ function mapPropertySchemaType(propertySchema: Record<string, unknown>): void {
     propertySchema['type'] = Type.OBJECT;
     propertySchema['nullable'] = true;
   } else if (typeof rawType === 'string') {
-    propertySchema['type'] = SCHEMA_TYPE_MAP[rawType] ?? Type.TYPE_UNSPECIFIED;
+    propertySchema['type'] = lookupSchemaType(rawType);
     if (
       propertySchema['type'] === Type.ARRAY &&
       isPlainRecord(propertySchema['items'])
@@ -630,8 +636,7 @@ function mapPropertySchemaType(propertySchema: Record<string, unknown>): void {
   if (Array.isArray(propertySchema['anyOf'])) {
     for (const branch of propertySchema['anyOf']) {
       if (isPlainRecord(branch) && typeof branch['type'] === 'string') {
-        branch['type'] =
-          SCHEMA_TYPE_MAP[branch['type']] ?? Type.TYPE_UNSPECIFIED;
+        branch['type'] = lookupSchemaType(branch['type']);
         propertySchema['type'] = branch['type'];
       }
     }
@@ -677,7 +682,7 @@ function resolveReturnSchema(
   }
   if (typeof returnTypeCandidate === 'string') {
     return {
-      type: SCHEMA_TYPE_MAP[returnTypeCandidate] ?? Type.TYPE_UNSPECIFIED,
+      type: lookupSchemaType(returnTypeCandidate),
     };
   }
   if (typeof func === 'function') {

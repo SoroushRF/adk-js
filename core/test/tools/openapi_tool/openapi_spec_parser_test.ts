@@ -698,6 +698,159 @@ describe('OpenApiSpecParser', () => {
       expect(third.title).toBeUndefined();
     });
   });
+
+  describe('prototype-safe spec parsing', () => {
+    it('should leave $ref "#/constructor" unresolved without throwing', () => {
+      const spec: OpenAPIV3.Document = {
+        openapi: '3.0.0',
+        info: {title: 'Ref Security API', version: '1.0.0'},
+        paths: {
+          '/items': {
+            post: {
+              operationId: 'createItem',
+              requestBody: {
+                content: {
+                  'application/json': {
+                    schema: {$ref: '#/constructor'},
+                  },
+                },
+              },
+              responses: {},
+            },
+          },
+        },
+      };
+
+      const parsed = new OpenApiSpecParser().parse(spec);
+      expect(parsed).toHaveLength(1);
+      const body = parsed[0].operation
+        .requestBody as OpenAPIV3.RequestBodyObject;
+      expect(body.content['application/json'].schema).toEqual({
+        $ref: '#/constructor',
+      });
+    });
+
+    it('should leave $ref "#/__proto__" unresolved instead of resolving Object.prototype', () => {
+      const spec: OpenAPIV3.Document = {
+        openapi: '3.0.0',
+        info: {title: 'Ref Security API', version: '1.0.0'},
+        paths: {
+          '/items': {
+            post: {
+              operationId: 'createItem',
+              requestBody: {
+                content: {
+                  'application/json': {
+                    schema: {$ref: '#/__proto__'},
+                  },
+                },
+              },
+              responses: {},
+            },
+          },
+        },
+      };
+
+      const parsed = new OpenApiSpecParser().parse(spec);
+      expect(parsed).toHaveLength(1);
+      const body = parsed[0].operation
+        .requestBody as OpenAPIV3.RequestBodyObject;
+      expect(body.content['application/json'].schema).toEqual({
+        $ref: '#/__proto__',
+      });
+    });
+
+    it('should preserve an own "__proto__" key without mutating object prototypes', () => {
+      const spec = JSON.parse(`{
+        "openapi": "3.0.0",
+        "info": {"title": "Proto Key API", "version": "1.0.0"},
+        "paths": {
+          "/items": {
+            "post": {
+              "operationId": "createItem",
+              "requestBody": {
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "type": "object",
+                      "properties": {
+                        "__proto__": {"type": "STRING"}
+                      }
+                    }
+                  }
+                }
+              },
+              "responses": {}
+            }
+          }
+        }
+      }`) as OpenAPIV3.Document;
+
+      const parsed = new OpenApiSpecParser().parse(spec);
+      expect(parsed).toHaveLength(1);
+      const body = parsed[0].operation
+        .requestBody as OpenAPIV3.RequestBodyObject;
+      const schema = body.content['application/json']
+        .schema as OpenAPIV3.SchemaObject;
+      const properties = schema.properties as Record<
+        string,
+        OpenAPIV3.SchemaObject
+      >;
+
+      expect(Object.getPrototypeOf(properties)).toBe(Object.prototype);
+      expect(Object.hasOwn(properties, '__proto__')).toBe(true);
+      expect(properties['__proto__']).toEqual({type: 'string'});
+      expect('type' in properties).toBe(false);
+    });
+
+    it('should leave authScheme undefined when security references inherited prototype keys', () => {
+      const spec = JSON.parse(`{
+        "openapi": "3.0.0",
+        "info": {"title": "Security Proto API", "version": "1.0.0"},
+        "security": [{"constructor": []}],
+        "paths": {
+          "/items": {
+            "get": {
+              "operationId": "listItems",
+              "responses": {}
+            },
+            "post": {
+              "operationId": "createItem",
+              "security": [{"__proto__": []}],
+              "responses": {}
+            }
+          }
+        }
+      }`) as OpenAPIV3.Document;
+
+      const parsed = new OpenApiSpecParser().parse(spec);
+      expect(parsed).toHaveLength(2);
+
+      const getOp = parsed.find((op) => op.name === 'list_items');
+      const postOp = parsed.find((op) => op.name === 'create_item');
+      expect(getOp).toBeDefined();
+      expect(postOp).toBeDefined();
+      expect(getOp?.authScheme).toBeUndefined();
+      expect(postOp?.authScheme).toBeUndefined();
+    });
+
+    it('should reject inherited prototype keys as server URL variables', () => {
+      const buildSpec = (url: string): OpenAPIV3.Document => ({
+        openapi: '3.0.0',
+        info: {title: 'Server Proto API', version: '1.0.0'},
+        servers: [{url, variables: {}}],
+        paths: {'/items': {get: {operationId: 'listItems', responses: {}}}},
+      });
+
+      const parser = new OpenApiSpecParser();
+      expect(() =>
+        parser.parse(buildSpec('https://{constructor}.api.example.com')),
+      ).toThrow("Unresolved server URL variable 'constructor'");
+      expect(() =>
+        parser.parse(buildSpec('https://{__proto__}.api.example.com')),
+      ).toThrow("Unresolved server URL variable '__proto__'");
+    });
+  });
 });
 
 /** Returns the schema of a parsed operation's return value. */

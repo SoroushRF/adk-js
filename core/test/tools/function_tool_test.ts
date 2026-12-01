@@ -1039,6 +1039,35 @@ describe('FunctionTool', () => {
       });
     });
 
+    it('maps inherited prototype keys in property types, anyOf branches, and returnType to Type.TYPE_UNSPECIFIED', () => {
+      const decl = buildFunctionDeclarationUtil(
+        true,
+        'prototypeTypeTool',
+        'Maps inherited prototype keys to unspecified.',
+        Object.assign(function prototypeTypeTool() {}, {
+          returnType: 'constructor',
+        }),
+        {
+          properties: {
+            directProto: {type: 'constructor'},
+            unionProto: {anyOf: [{type: 'toString'}]},
+          },
+        },
+      );
+
+      expect(decl.parameters).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          directProto: {type: Type.TYPE_UNSPECIFIED},
+          unionProto: {
+            type: Type.TYPE_UNSPECIFIED,
+            anyOf: [{type: Type.TYPE_UNSPECIFIED}],
+          },
+        },
+      });
+      expect(decl.response).toEqual({type: Type.TYPE_UNSPECIFIED});
+    });
+
     it('maps a nested object schema input to Type.OBJECT', () => {
       const decl = buildFunctionDeclarationUtil(
         false,

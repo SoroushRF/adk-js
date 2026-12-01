@@ -728,4 +728,32 @@ describe('OperationParser', () => {
       expect(parser.getDescription()).toBe('');
     });
   });
+
+  describe('prototype-safe JSON schema generation', () => {
+    it('should define a "__proto__" parameter as an own property without mutating the prototype', () => {
+      const op: OpenAPIV3.OperationObject = {
+        operationId: 'protoParamOp',
+        parameters: [
+          {
+            name: '__proto__',
+            in: 'query',
+            required: true,
+            schema: {type: 'string'},
+          },
+        ],
+        responses: {},
+      };
+
+      const schema = new OperationParser(op, {
+        preservePropertyNames: true,
+      }).getJsonSchema();
+      const properties = schema.properties as Record<string, unknown>;
+
+      expect(Object.getPrototypeOf(properties)).toBe(Object.prototype);
+      expect(Object.hasOwn(properties, '__proto__')).toBe(true);
+      expect(properties['__proto__']).toEqual({type: 'string'});
+      expect('type' in properties).toBe(false);
+      expect(schema.required).toEqual(['__proto__']);
+    });
+  });
 });

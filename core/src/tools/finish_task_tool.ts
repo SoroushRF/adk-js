@@ -135,6 +135,8 @@ export class FinishTaskTool extends BaseTool {
       return required;
     }
     const obj = value as Record<string, unknown>;
-    return required.filter((key) => obj[key] === undefined);
+    return required.filter(
+      (key) => !Object.hasOwn(obj, key) || obj[key] === undefined,
+    );
   }
 }

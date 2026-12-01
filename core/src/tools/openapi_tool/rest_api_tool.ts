@@ -352,6 +352,23 @@ function appendParamValue(
   }
 }
 
+/**
+ * Defines an own enumerable property on `target` without invoking inherited
+ * setters such as `Object.prototype.__proto__`.
+ */
+function setOwnProperty<T>(
+  target: Record<string, T>,
+  key: string,
+  value: T,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 export function prepareRequestParams(
   endpoint: OperationEndpoint,
   parameters: ApiParameter[],
@@ -375,9 +392,10 @@ export function prepareRequestParams(
 
     if (location === 'path') {
       if (argValue !== undefined && argValue !== null) {
-        pathParams[originalName] = encodePathParamValue(
+        setOwnProperty(
+          pathParams,
           originalName,
-          toParamString(argValue),
+          encodePathParamValue(originalName, toParamString(argValue)),
         );
       }
     } else if (location === 'query') {
@@ -389,11 +407,11 @@ export function prepareRequestParams(
       }
     } else if (location === 'header') {
       if (argValue !== undefined && argValue !== null) {
-        headers[originalName] = toParamString(argValue);
+        setOwnProperty(headers, originalName, toParamString(argValue));
       }
     } else if (location === 'cookie') {
       if (argValue !== undefined && argValue !== null) {
-        cookies[originalName] = toParamString(argValue);
+        setOwnProperty(cookies, originalName, toParamString(argValue));
       }
     } else if (location === 'body') {
       if (
@@ -403,7 +421,7 @@ export function prepareRequestParams(
       ) {
         body = argValue;
       } else {
-        bodyData[originalName] = argValue;
+        setOwnProperty(bodyData, originalName, argValue);
       }
     }
   }

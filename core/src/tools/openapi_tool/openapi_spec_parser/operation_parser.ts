@@ -271,7 +271,12 @@ export class OperationParser {
     const required: string[] = [];
 
     for (const param of this.params) {
-      properties[param.name] = param.paramSchema;
+      Object.defineProperty(properties, param.name, {
+        value: param.paramSchema,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
       if (param.required) {
         required.push(param.name);
       }

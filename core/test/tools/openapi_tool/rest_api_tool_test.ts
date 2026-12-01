@@ -1180,6 +1180,74 @@ describe('RestApiTool Utilities', () => {
         expect(new URL(result.url).pathname).toBe('/v1/users/%252e%252e');
       });
     });
+
+    it('should store "__proto__" parameter names as own properties without prototype mutation', () => {
+      const protoEndpoint = {
+        baseUrl: 'https://api.example.com',
+        path: '/items/{__proto__}',
+        method: 'POST',
+      };
+      const parameters: ApiParameter[] = [
+        {
+          name: 'pathProto',
+          originalName: '__proto__',
+          paramLocation: 'path',
+          paramSchema: {type: 'string'},
+          required: true,
+        },
+        {
+          name: 'headerProto',
+          originalName: '__proto__',
+          paramLocation: 'header',
+          paramSchema: {type: 'string'},
+          required: false,
+        },
+        {
+          name: 'cookieProto',
+          originalName: '__proto__',
+          paramLocation: 'cookie',
+          paramSchema: {type: 'string'},
+          required: false,
+        },
+        {
+          name: 'bodyProto',
+          originalName: '__proto__',
+          paramLocation: 'body',
+          paramSchema: {type: 'object'},
+          required: false,
+        },
+      ];
+
+      const prepared = prepareRequestParams(protoEndpoint, parameters, {
+        pathProto: 'item-1',
+        headerProto: 'header-value',
+        cookieProto: 'cookie-value',
+        bodyProto: {admin: true},
+      });
+
+      expect(prepared.url).toBe('https://api.example.com/items/item-1');
+
+      expect(Object.getPrototypeOf(prepared.headers)).toBe(Object.prototype);
+      expect(Object.hasOwn(prepared.headers, '__proto__')).toBe(true);
+      expect(prepared.headers['__proto__']).toBe('header-value');
+
+      expect(Object.getPrototypeOf(prepared.cookies)).toBe(Object.prototype);
+      expect(Object.hasOwn(prepared.cookies, '__proto__')).toBe(true);
+      expect(prepared.cookies['__proto__']).toBe('cookie-value');
+
+      expect(Object.getPrototypeOf(prepared.bodyData)).toBe(Object.prototype);
+      expect(Object.hasOwn(prepared.bodyData, '__proto__')).toBe(true);
+      expect('admin' in prepared.bodyData).toBe(false);
+      expect(prepared.bodyData['__proto__']).toEqual({admin: true});
+
+      const serializedBody = prepareRequestBody(
+        {content: {'application/json': {schema: {type: 'object'}}}},
+        prepared.body,
+        prepared.bodyData,
+        prepared.headers,
+      );
+      expect(serializedBody).toBe('{"__proto__":{"admin":true}}');
+    });
   });
 
   describe('query parameter serialization', () => {
