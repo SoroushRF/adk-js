@@ -229,7 +229,11 @@ function resolvePointer(document: unknown, ref: string): unknown {
     const segment = decodeURIComponent(rawSegment)
       .replaceAll('~1', '/')
       .replaceAll('~0', '~');
-    if (node === null || typeof node !== 'object') {
+    if (
+      node === null ||
+      typeof node !== 'object' ||
+      !Object.hasOwn(node, segment)
+    ) {
       throw UNRESOLVABLE_REF;
     }
     node = (node as Record<string, unknown>)[segment];
@@ -265,7 +269,9 @@ function inlineRefs(
     return node;
   }
   const entries = Object.entries(node as Record<string, unknown>);
-  const ref = (node as Record<string, unknown>)['$ref'];
+  const ref = Object.hasOwn(node, '$ref')
+    ? (node as Record<string, unknown>)['$ref']
+    : undefined;
   if (typeof ref === 'string') {
     if (seen.has(ref)) {
       throw UNRESOLVABLE_REF;

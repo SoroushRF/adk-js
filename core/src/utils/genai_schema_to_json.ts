@@ -78,7 +78,12 @@ export function genaiSchemaToJsonSchema(
         for (const [name, property] of Object.entries(
           value as Record<string, Schema>,
         )) {
-          properties[name] = genaiSchemaToJsonSchema(property);
+          Object.defineProperty(properties, name, {
+            value: genaiSchemaToJsonSchema(property),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
         }
         out['properties'] = properties;
         break;
@@ -94,16 +99,23 @@ export function genaiSchemaToJsonSchema(
         }
         break;
       default:
-        out[key] = NUMERIC_STRING_KEYS.includes(
-          key as (typeof NUMERIC_STRING_KEYS)[number],
-        )
-          ? Number(value)
-          : value;
+        Object.defineProperty(out, key, {
+          value: NUMERIC_STRING_KEYS.includes(
+            key as (typeof NUMERIC_STRING_KEYS)[number],
+          )
+            ? Number(value)
+            : value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
     }
   }
 
   const typeName =
-    typeof schema.type === 'string' ? TYPE_NAMES[schema.type] : undefined;
+    typeof schema.type === 'string' && Object.hasOwn(TYPE_NAMES, schema.type)
+      ? TYPE_NAMES[schema.type]
+      : undefined;
   if (typeName) {
     out['type'] = schema.nullable ? [typeName, 'null'] : typeName;
   }
