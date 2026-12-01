@@ -436,10 +436,9 @@ function convertSchemaField(field: string, value: unknown): unknown {
   }
   if (
     STRINGIFIED_CONSTRAINT_FIELD_SET.has(field) &&
-    typeof value === 'number' &&
-    Number.isFinite(value)
+    typeof value === 'number'
   ) {
-    return String(value);
+    return Number.isFinite(value) ? String(value) : undefined;
   }
   return value;
 }
