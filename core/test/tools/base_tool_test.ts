@@ -7,6 +7,8 @@
 import {
   BaseTool,
   Context,
+  FunctionTool,
+  GOOGLE_SEARCH,
   InMemorySessionService,
   InvocationContext,
   LlmRequest,
@@ -15,6 +17,7 @@ import {
 } from '@google/adk';
 import {FunctionDeclaration, Tool, Type} from '@google/genai';
 import {describe, expect, it} from 'vitest';
+import {z} from 'zod';
 
 class TestingTool extends BaseTool {
   private readonly declaration?: FunctionDeclaration;
@@ -151,6 +154,102 @@ describe('BaseTool.processLlmRequest', () => {
 
     const secondTool = llmRequest.config?.tools?.[1] as Tool | undefined;
     expect(secondTool?.functionDeclarations?.[1]).toEqual(declaration);
+  });
+
+  it('consolidates declarations from sequential calls into a single tool entry', async () => {
+    const toolOne = new FunctionTool({
+      name: 'toolOne',
+      description: 'First tool.',
+      parameters: z.object({query: z.string()}),
+      execute: async () => 'one',
+    });
+    const toolTwo = new FunctionTool({
+      name: 'toolTwo',
+      description: 'Second tool.',
+      parameters: z.object({query: z.string()}),
+      execute: async () => 'two',
+    });
+    const toolThree = new FunctionTool({
+      name: 'toolThree',
+      description: 'Third tool.',
+      parameters: z.object({query: z.string()}),
+      execute: async () => 'three',
+    });
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    const toolContext = await createToolContext();
+
+    await toolOne.processLlmRequest({toolContext, llmRequest});
+    await toolTwo.processLlmRequest({toolContext, llmRequest});
+    await toolThree.processLlmRequest({toolContext, llmRequest});
+
+    expect(llmRequest.config?.tools).toHaveLength(1);
+    expect(llmRequest.config?.tools?.[0]).toEqual({
+      functionDeclarations: [
+        toolOne._getDeclaration(),
+        toolTwo._getDeclaration(),
+        toolThree._getDeclaration(),
+      ],
+    });
+    expect(llmRequest.toolsDict).toEqual({
+      toolOne,
+      toolTwo,
+      toolThree,
+    });
+  });
+
+  it('calls _getDeclaration once across normal registration, BuiltInTool displacement, and declarationless duplicates', async () => {
+    class CountingTool extends BaseTool {
+      declarationCalls = 0;
+
+      constructor(
+        name: string,
+        private readonly declaration?: FunctionDeclaration,
+      ) {
+        super({name, description: 'Counting test tool.'});
+      }
+
+      override _getDeclaration(): FunctionDeclaration | undefined {
+        this.declarationCalls += 1;
+        return this.declaration;
+      }
+
+      override async runAsync(): Promise<unknown> {
+        return undefined;
+      }
+    }
+
+    const toolContext = await createToolContext();
+    const llmRequest: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+
+    const primaryTool = new CountingTool('lookupDocs', {
+      name: 'lookupDocs',
+      description: 'Looks up docs.',
+    });
+    await primaryTool.processLlmRequest({toolContext, llmRequest});
+    expect(primaryTool.declarationCalls).toBe(1);
+
+    const declarationlessDuplicate = new CountingTool('lookupDocs', undefined);
+    await declarationlessDuplicate.processLlmRequest({toolContext, llmRequest});
+    expect(declarationlessDuplicate.declarationCalls).toBe(1);
+    expect(llmRequest.toolsDict['lookupDocs']).toBe(primaryTool);
+
+    await GOOGLE_SEARCH.processLlmRequest({toolContext, llmRequest});
+    const displacingTool = new CountingTool(GOOGLE_SEARCH.name, {
+      name: GOOGLE_SEARCH.name,
+      description: 'Local search override.',
+    });
+    await displacingTool.processLlmRequest({toolContext, llmRequest});
+    expect(displacingTool.declarationCalls).toBe(1);
+    expect(llmRequest.toolsDict[GOOGLE_SEARCH.name]).toBe(displacingTool);
   });
 });
 

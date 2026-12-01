@@ -14,6 +14,7 @@ import {
   Part,
   Tool,
 } from '@google/genai';
+import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {logger} from '../utils/logger.js';
 import {LlmRequest} from './llm_request.js';
 import {LlmResponse} from './llm_response.js';
@@ -908,7 +909,7 @@ export async function* generateContentViaInteractions(
     })) as AsyncIterable<ExtendedInteractionSSEEvent>;
 
     const aggregatedParts: Part[] = [];
-    for await (const event of responses) {
+    for await (const event of toClosableAsyncIterable(responses)) {
       const interactionId = extractStreamInteractionId(event);
       if (interactionId) {
         currentInteractionId = interactionId;

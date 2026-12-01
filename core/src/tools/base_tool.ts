@@ -4,12 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {FunctionDeclaration, Tool} from '@google/genai';
+import {FunctionDeclaration} from '@google/genai';
 
-import {LlmRequest} from '../models/llm_request.js';
+import {appendTools, LlmRequest} from '../models/llm_request.js';
 import {getGoogleLlmVariant} from '../utils/variant_utils.js';
 
 import {Context} from '../agents/context.js';
+import {IN_MODEL_TOOL_SYMBOL, isInModelTool} from './in_model_tool.js';
+
+export {IN_MODEL_TOOL_SYMBOL, isInModelTool};
 
 /**
  * The parameters for `runAsync`.
@@ -43,25 +46,6 @@ export interface BaseToolParams {
  * Defined once and shared by all BaseTool instances.
  */
 const BASE_TOOL_SIGNATURE_SYMBOL = Symbol.for('google.adk.baseTool');
-
-/**
- * Marks a tool the model runs itself rather than the framework — see
- * `BuiltInTool`. Such a tool claims its name in the `toolsDict` only so a
- * function call naming it can be routed, so a genuinely callable tool of the
- * same name takes precedence over it.
- */
-export const IN_MODEL_TOOL_SYMBOL = Symbol.for('google.adk.inModelTool');
-
-/**
- * Whether `tool` is one the model runs itself.
- */
-export function isInModelTool(tool: unknown): boolean {
-  return (
-    typeof tool === 'object' &&
-    tool !== null &&
-    (tool as Record<symbol, unknown>)[IN_MODEL_TOOL_SYMBOL] === true
-  );
-}
 
 /**
  * Type guard to check if an object is an instance of BaseTool.
@@ -163,11 +147,6 @@ export abstract class BaseTool {
    * @param request The request to process the LLM request.
    */
   async processLlmRequest({llmRequest}: ToolProcessLlmRequest): Promise<void> {
-    const functionDeclaration = this._getDeclaration();
-    if (!functionDeclaration) {
-      return;
-    }
-
     // An in-model tool holds the name only so a call naming it can be routed;
     // a callable tool of the same name displaces it rather than colliding.
     // `Object.hasOwn` rather than a plain lookup, so a tool named after an
@@ -176,25 +155,13 @@ export abstract class BaseTool {
       ? llmRequest.toolsDict[this.name]
       : undefined;
     if (registered && !isInModelTool(registered)) {
-      throw new Error(`Duplicate tool name: ${this.name}`);
-    }
-
-    llmRequest.toolsDict[this.name] = this;
-
-    const tool = findToolWithFunctionDeclarations(llmRequest);
-    if (tool) {
-      if (!tool.functionDeclarations) {
-        tool.functionDeclarations = [];
+      if (this._getDeclaration()) {
+        throw new Error(`Duplicate tool name: ${this.name}`);
       }
-
-      tool.functionDeclarations.push(functionDeclaration);
-    } else {
-      llmRequest.config = llmRequest.config || {};
-      llmRequest.config.tools = llmRequest.config.tools || [];
-      llmRequest.config.tools.push({
-        functionDeclarations: [functionDeclaration],
-      });
+      return;
     }
+
+    appendTools(llmRequest, [this]);
   }
 
   /**
@@ -203,12 +170,4 @@ export abstract class BaseTool {
   get apiVariant() {
     return getGoogleLlmVariant();
   }
-}
-
-function findToolWithFunctionDeclarations(
-  llmRequest: LlmRequest,
-): Tool | undefined {
-  return (llmRequest.config?.tools || []).find(
-    (tool) => 'functionDeclarations' in tool,
-  ) as Tool | undefined;
 }
