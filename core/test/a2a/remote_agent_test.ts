@@ -1143,4 +1143,102 @@ describe('A2ARemoteAgent', () => {
     const dumped = JSON.stringify(capturedParts);
     expect(dumped).not.toContain('SUPER_SECRET_DO_NOT_LEAK');
   });
+
+  describe('async generator cleanup', () => {
+    it('closes sendMessageStream with return(undefined) when next() rejects', async () => {
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<A2AStreamEventData, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const customStream: AsyncGenerator<A2AStreamEventData, void, undefined> =
+        {
+          next: async () => {
+            throw new Error('stream next failed');
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+      vi.mocked(mockClient.sendMessageStream).mockReturnValue(customStream);
+
+      const agent = new RemoteA2AAgent({
+        name: 'remoteCleanupAgent',
+        client: mockClient,
+      });
+
+      const events: AdkEvent[] = [];
+      for await (const event of agent.runAsync(createMockContext())) {
+        events.push(event);
+      }
+
+      expect(returnSpy).toHaveBeenCalledTimes(1);
+      expect(returnSpy).toHaveBeenCalledWith(undefined);
+      expect(events).toHaveLength(1);
+      expect(events[0].errorMessage).toContain('stream next failed');
+      expect(events[0].turnComplete).toBe(true);
+    });
+
+    it('closes sendMessageStream with return(undefined) when afterRequestCallbacks throws', async () => {
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<A2AStreamEventData, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      let yielded = false;
+      const customStream: AsyncGenerator<A2AStreamEventData, void, undefined> =
+        {
+          next: async () => {
+            if (yielded) {
+              return {value: undefined, done: true};
+            }
+            yielded = true;
+            return {
+              value: {
+                kind: 'message',
+                messageId: 'msg-cleanup-1',
+                role: 'agent',
+                parts: [{kind: 'text', text: 'chunk-1'}],
+              },
+              done: false,
+            };
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+      vi.mocked(mockClient.sendMessageStream).mockReturnValue(customStream);
+
+      const agent = new RemoteA2AAgent({
+        name: 'remoteCleanupCallbackAgent',
+        client: mockClient,
+        afterRequestCallbacks: [
+          async () => {
+            throw new Error('afterRequest callback failed');
+          },
+        ],
+      });
+
+      const events: AdkEvent[] = [];
+      for await (const event of agent.runAsync(createMockContext())) {
+        events.push(event);
+      }
+
+      expect(returnSpy).toHaveBeenCalledTimes(1);
+      expect(returnSpy).toHaveBeenCalledWith(undefined);
+      expect(events).toHaveLength(1);
+      expect(events[0].errorMessage).toContain('afterRequest callback failed');
+      expect(events[0].turnComplete).toBe(true);
+    });
+  });
 });

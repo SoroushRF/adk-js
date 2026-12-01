@@ -5,7 +5,7 @@
  */
 
 import {Event} from '../events/event.js';
-
+import {Aclosing} from '../utils/context_utils.js';
 import {deprecated} from '../utils/deprecated.js';
 import {BaseAgent} from './base_agent.js';
 import {InvocationContext} from './invocation_context.js';
@@ -57,16 +57,30 @@ export class ParallelAgent extends BaseAgent {
   protected async *runAsyncImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
-    const agentRuns = this.subAgents.map((subAgent) =>
-      subAgent.runAsync(createBranchCtxForSubAgent(this, subAgent, context)),
-    );
+    const branchAbort = createBranchAbort(context.abortSignal);
+    try {
+      const agentRuns = this.subAgents.map((subAgent) =>
+        subAgent.runAsync(
+          createBranchCtxForSubAgent({
+            agent: this,
+            subAgent,
+            originalContext: context,
+            abortSignal: branchAbort.controller.signal,
+          }),
+        ),
+      );
 
-    for await (const event of mergeAgentRuns(agentRuns)) {
-      if (context.abortSignal?.aborted) {
-        return;
+      for await (const event of new Aclosing(
+        mergeAgentRuns(agentRuns, branchAbort.controller),
+      )) {
+        if (context.abortSignal?.aborted) {
+          return;
+        }
+
+        yield event;
       }
-
-      yield event;
+    } finally {
+      branchAbort.dispose();
     }
   }
 
@@ -78,62 +92,126 @@ export class ParallelAgent extends BaseAgent {
   }
 }
 
-/**
- * Create isolated branch for every sub-agent.
- */
-function createBranchCtxForSubAgent(
-  agent: BaseAgent,
-  subAgent: BaseAgent,
-  originalContext: InvocationContext,
-): InvocationContext {
-  const invocationContext = new InvocationContext(originalContext);
-  const branchSuffix = `${agent.name}.${subAgent.name}`;
-  invocationContext.branch = invocationContext.branch
-    ? `${invocationContext.branch}.${branchSuffix}`
-    : branchSuffix;
-
-  return invocationContext;
+interface BranchAbort {
+  readonly controller: AbortController;
+  readonly dispose: () => void;
 }
 
 /**
- * Merges the agent run event generator.
+ * Creates a branch-scoped {@link AbortController} chained to `parentSignal`
+ * when provided, and returns a `dispose` callback that detaches the parent
+ * listener when the run completes.
+ */
+function createBranchAbort(parentSignal?: AbortSignal): BranchAbort {
+  const controller = new AbortController();
+  if (!parentSignal) {
+    return {controller, dispose: () => {}};
+  }
+  if (parentSignal.aborted) {
+    controller.abort(parentSignal.reason);
+    return {controller, dispose: () => {}};
+  }
+  const onParentAbort = () => controller.abort(parentSignal.reason);
+  parentSignal.addEventListener('abort', onParentAbort, {once: true});
+  return {
+    controller,
+    dispose: () => parentSignal.removeEventListener('abort', onParentAbort),
+  };
+}
+
+interface CreateBranchContextParams {
+  readonly agent: BaseAgent;
+  readonly subAgent: BaseAgent;
+  readonly originalContext: InvocationContext;
+  readonly abortSignal: AbortSignal;
+}
+
+/**
+ * Create isolated branch context for every sub-agent.
+ */
+function createBranchCtxForSubAgent({
+  agent,
+  subAgent,
+  originalContext,
+  abortSignal,
+}: CreateBranchContextParams): InvocationContext {
+  const branchSuffix = `${agent.name}.${subAgent.name}`;
+  const branch = originalContext.branch
+    ? `${originalContext.branch}.${branchSuffix}`
+    : branchSuffix;
+
+  return new InvocationContext({
+    ...originalContext,
+    branch,
+    abortSignal,
+  });
+}
+
+/**
+ * Starts the next step of a wrapped branch generator and attaches a no-op
+ * rejection handler on creation so a rejection while `mergeAgentRuns` is
+ * suspended at `yield` or `close()` never triggers `unhandledRejection`.
+ * Returns the original unchained promise so `Promise.race` still rejects.
+ */
+function nextAgentRunStep(
+  run: Aclosing<Event, void, void>,
+  index: number,
+): Promise<{result: IteratorResult<Event, void>; index: number}> {
+  const promise = run.next().then((result) => ({result, index}));
+  void promise.catch(() => {});
+  return promise;
+}
+
+/**
+ * Merges the agent run event generators.
  *
  * This implementation guarantees for each agent, it won't move on until the
  * generated event is processed by upstream runner.
  *
  * @param agentRuns A list of async generators that yield events from each
  *     agent.
- *
- * @returns A list of async generators that yield events from each agent.
+ * @param branchAbortController Branch-scoped controller aborted on early exit
+ *     or branch failure so in-flight siblings can settle before closing.
  *
  * @yield The next event from the merged generator.
  */
 async function* mergeAgentRuns(
   agentRuns: AsyncGenerator<Event, void, void>[],
+  branchAbortController: AbortController,
 ): AsyncGenerator<Event, void, void> {
+  const closingRuns = agentRuns.map((run) => new Aclosing(run));
   const pendingPromises = new Map<
     number,
-    Promise<{result: IteratorResult<Event>; index: number}>
+    Promise<{result: IteratorResult<Event, void>; index: number}>
   >();
+  let completedNormally = false;
 
-  for (const [index, generator] of agentRuns.entries()) {
-    const promise = generator.next().then((result) => ({result, index}));
-    pendingPromises.set(index, promise);
-  }
-
-  while (pendingPromises.size > 0) {
-    const {result, index} = await Promise.race(pendingPromises.values());
-
-    if (result.done) {
-      pendingPromises.delete(index);
-      continue;
+  try {
+    for (const [index, generator] of closingRuns.entries()) {
+      pendingPromises.set(index, nextAgentRunStep(generator, index));
     }
 
-    yield result.value;
+    while (pendingPromises.size > 0) {
+      const {result, index} = await Promise.race(pendingPromises.values());
 
-    const nextPromise = agentRuns[index]
-      .next()
-      .then((result) => ({result, index}));
-    pendingPromises.set(index, nextPromise);
+      if (result.done) {
+        pendingPromises.delete(index);
+        await closingRuns[index].close();
+        continue;
+      }
+
+      yield result.value;
+
+      pendingPromises.set(index, nextAgentRunStep(closingRuns[index], index));
+    }
+
+    completedNormally = true;
+  } finally {
+    if (!completedNormally) {
+      // Abort before closing so siblings suspended on next() can unblock and
+      // run return(undefined) without waiting behind an in-flight step.
+      branchAbortController.abort();
+    }
+    await Promise.allSettled(closingRuns.map((run) => run.close()));
   }
 }

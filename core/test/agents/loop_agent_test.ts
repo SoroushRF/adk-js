@@ -465,4 +465,163 @@ describe('LoopAgent', () => {
 
     expect(yieldedEvents.length).toBe(0);
   });
+
+  describe('async generator cleanup', () => {
+    function createRejectingGenerator(message: string) {
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<Event, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const generator: AsyncGenerator<Event, void, void> = {
+        next: async () => {
+          throw new Error(message);
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      return {generator, returnSpy};
+    }
+
+    it('closes sub-agent generators when next() rejects in runAsync and runLive', async () => {
+      const asyncRejected = createRejectingGenerator(
+        'loop subAgent runAsync failed',
+      );
+      const liveRejected = createRejectingGenerator(
+        'loop subAgent runLive failed',
+      );
+
+      class RejectingLoopSubAgent extends BaseAgent {
+        protected override async *runAsyncImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+        override runAsync(): AsyncGenerator<Event, void, void> {
+          return asyncRejected.generator;
+        }
+        override runLive(): AsyncGenerator<Event, void, void> {
+          return liveRejected.generator;
+        }
+      }
+
+      const loopAgent = new LoopAgent({
+        name: 'loopCleanupAgent',
+        maxIterations: 2,
+        subAgents: [new RejectingLoopSubAgent({name: 'failingSub'})],
+      });
+      const context = new InvocationContext({
+        invocationId: 'inv-loop-reject',
+        agent: loopAgent,
+        session: createSession({
+          id: 'sess-loop-reject',
+          appName: 'test-app',
+          userId: 'user-1',
+        }),
+        pluginManager: new PluginManager(),
+      });
+
+      await expect(
+        (async () => {
+          for await (const _ of loopAgent.runAsync(context)) {
+            // Unreachable because next() rejects.
+          }
+        })(),
+      ).rejects.toThrow('loop subAgent runAsync failed');
+      expect(asyncRejected.returnSpy).toHaveBeenCalledTimes(1);
+      expect(asyncRejected.returnSpy).toHaveBeenCalledWith(undefined);
+
+      await expect(
+        (async () => {
+          for await (const _ of loopAgent.runLive(context)) {
+            // Unreachable because next() rejects.
+          }
+        })(),
+      ).rejects.toThrow('loop subAgent runLive failed');
+      expect(liveRejected.returnSpy).toHaveBeenCalledTimes(1);
+      expect(liveRejected.returnSpy).toHaveBeenCalledWith(undefined);
+    });
+
+    it('runs sub-agent finally cleanup when breaking early in runAsync and runLive', async () => {
+      let asyncCleaned = false;
+      let liveCleaned = false;
+
+      class CleanupLoopSubAgent extends BaseAgent {
+        protected override async *runAsyncImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          try {
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'first-async'}]},
+            });
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'second-async'}]},
+            });
+          } finally {
+            asyncCleaned = true;
+          }
+        }
+
+        protected override async *runLiveImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          try {
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'first-live'}]},
+            });
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'second-live'}]},
+            });
+          } finally {
+            liveCleaned = true;
+          }
+        }
+      }
+
+      const loopAgent = new LoopAgent({
+        name: 'loopEarlyBreakAgent',
+        maxIterations: 2,
+        subAgents: [new CleanupLoopSubAgent({name: 'cleanupSub'})],
+      });
+      const context = new InvocationContext({
+        invocationId: 'inv-loop-break',
+        agent: loopAgent,
+        session: createSession({
+          id: 'sess-loop-break',
+          appName: 'test-app',
+          userId: 'user-1',
+        }),
+        pluginManager: new PluginManager(),
+      });
+
+      for await (const _ of loopAgent.runAsync(context)) {
+        break;
+      }
+      expect(asyncCleaned).toBe(true);
+
+      for await (const _ of loopAgent.runLive(context)) {
+        break;
+      }
+      expect(liveCleaned).toBe(true);
+    });
+  });
 });

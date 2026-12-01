@@ -20,7 +20,7 @@ import {
   ReadonlyContext,
   SequentialAgent,
 } from '@google/adk';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 
 class MockSubAgent extends BaseAgent {
   private eventsToYield: Event[];
@@ -360,6 +360,157 @@ describe('SequentialAgent', () => {
       }
 
       expect(authors).toEqual(['base_sub1', 'base_sub2']);
+    });
+  });
+
+  describe('async generator cleanup', () => {
+    function createRejectingGenerator(message: string) {
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<Event, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const generator: AsyncGenerator<Event, void, void> = {
+        next: async () => {
+          throw new Error(message);
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      return {generator, returnSpy};
+    }
+
+    it('closes sub-agent generators when next() rejects and skips remaining sub-agents', async () => {
+      const asyncRejected = createRejectingGenerator(
+        'sequential subAgent runAsync failed',
+      );
+      const liveRejected = createRejectingGenerator(
+        'sequential subAgent runLive failed',
+      );
+
+      class RejectingSubAgent extends BaseAgent {
+        protected override async *runAsyncImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+        override runAsync(): AsyncGenerator<Event, void, void> {
+          return asyncRejected.generator;
+        }
+        override runLive(): AsyncGenerator<Event, void, void> {
+          return liveRejected.generator;
+        }
+      }
+
+      const secondSub = new MockSubAgent({name: 'secondSub'}, []);
+      const secondRunAsyncSpy = vi.spyOn(secondSub, 'runAsync');
+      const secondRunLiveSpy = vi.spyOn(secondSub, 'runLive');
+
+      const seq = new SequentialAgent({
+        name: 'seqCleanupAgent',
+        subAgents: [new RejectingSubAgent({name: 'firstSub'}), secondSub],
+      });
+      const context = makeContext(seq);
+
+      await expect(
+        (async () => {
+          for await (const _ of seq.runAsync(context)) {
+            // Unreachable because next() rejects.
+          }
+        })(),
+      ).rejects.toThrow('sequential subAgent runAsync failed');
+      expect(asyncRejected.returnSpy).toHaveBeenCalledTimes(1);
+      expect(asyncRejected.returnSpy).toHaveBeenCalledWith(undefined);
+      expect(secondRunAsyncSpy).not.toHaveBeenCalled();
+
+      await expect(
+        (async () => {
+          for await (const _ of seq.runLive(context)) {
+            // Unreachable because next() rejects.
+          }
+        })(),
+      ).rejects.toThrow('sequential subAgent runLive failed');
+      expect(liveRejected.returnSpy).toHaveBeenCalledTimes(1);
+      expect(liveRejected.returnSpy).toHaveBeenCalledWith(undefined);
+      expect(secondRunLiveSpy).not.toHaveBeenCalled();
+    });
+
+    it('runs finally cleanup on the active sub-agent and skips the second sub-agent on early break', async () => {
+      let asyncCleaned = false;
+      let liveCleaned = false;
+
+      class CleanupSubAgent extends BaseAgent {
+        protected override async *runAsyncImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          try {
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'async-1'}]},
+            });
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'async-2'}]},
+            });
+          } finally {
+            asyncCleaned = true;
+          }
+        }
+
+        protected override async *runLiveImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          try {
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'live-1'}]},
+            });
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'live-2'}]},
+            });
+          } finally {
+            liveCleaned = true;
+          }
+        }
+      }
+
+      const secondSub = new MockSubAgent({name: 'secondSub'}, []);
+      const secondRunAsyncSpy = vi.spyOn(secondSub, 'runAsync');
+      const secondRunLiveSpy = vi.spyOn(secondSub, 'runLive');
+
+      const seq = new SequentialAgent({
+        name: 'seqEarlyBreakAgent',
+        subAgents: [new CleanupSubAgent({name: 'firstSub'}), secondSub],
+      });
+      const context = makeContext(seq);
+
+      for await (const _ of seq.runAsync(context)) {
+        break;
+      }
+      expect(asyncCleaned).toBe(true);
+      expect(secondRunAsyncSpy).not.toHaveBeenCalled();
+
+      for await (const _ of seq.runLive(context)) {
+        break;
+      }
+      expect(liveCleaned).toBe(true);
+      expect(secondRunLiveSpy).not.toHaveBeenCalled();
     });
   });
 });

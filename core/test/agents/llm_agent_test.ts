@@ -603,6 +603,54 @@ describe('LlmAgent Schema Initialization', () => {
     expect(agent.disallowTransferToPeers).toBe(true);
     warnSpy.mockRestore();
   });
+
+  it('constructs with both outputSchema and a prefixed BaseToolset without throwing and resolves prefixed tool names', async () => {
+    const tool = new FunctionTool({
+      name: 'lookupItem',
+      description: 'Looks up an item by id.',
+      execute: async () => ({found: true}),
+    });
+
+    class PrefixedDemoToolset extends BaseToolset {
+      constructor() {
+        super({toolNamePrefix: 'catalog'});
+      }
+
+      override async getTools(): Promise<BaseTool[]> {
+        return [tool];
+      }
+    }
+
+    const agent = new LlmAgent({
+      name: 'structuredToolAgent',
+      outputSchema: {
+        type: Type.OBJECT,
+        properties: {summary: {type: Type.STRING}},
+        required: ['summary'],
+      },
+      tools: [new PrefixedDemoToolset()],
+    });
+
+    const resolvedTools = await agent.canonicalTools(
+      new ReadonlyContext(
+        new InvocationContext({
+          invocationId: 'inv-structured-tool',
+          agent,
+          session: createSession({
+            id: 'sess-structured-tool',
+            appName: 'test-app',
+            userId: 'user-1',
+          }),
+          pluginManager: new PluginManager(),
+        }),
+      ),
+    );
+
+    expect(resolvedTools.map((resolved) => resolved.name)).toEqual([
+      'catalog_lookupItem',
+    ]);
+    expect(tool.name).toBe('lookupItem');
+  });
 });
 
 describe('LlmAgent Output Processing', () => {
