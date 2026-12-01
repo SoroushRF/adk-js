@@ -1412,6 +1412,26 @@ describe('RequestConfirmationLlmRequestProcessor approval lifecycle', () => {
       );
     });
 
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'refuses an unregistered pinned call named %s without resolving Object.prototype',
+      async (toolName) => {
+        const prototypeCall: FunctionCall = {
+          id: 'call-proto',
+          name: toolName,
+          args: {},
+        };
+
+        await expectRefusal(
+          [
+            ...pausedCallEvents({call: prototypeCall, pinned: prototypeCall}),
+            approvalEvent(['gate-1']),
+          ],
+          'unregistered_tool',
+          {tools: []},
+        );
+      },
+    );
+
     it('refuses a gate for a tool that does not ask for approval', async () => {
       const ungated = new FunctionTool({
         name: 'wire_transfer',

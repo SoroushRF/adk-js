@@ -350,7 +350,10 @@ async function bindApprovedCalls(options: {
     if (!original) {
       throw refuse('unknown_original_call');
     }
-    const tool = toolsDict[pinned.name!];
+    const tool =
+      pinned.name && Object.hasOwn(toolsDict, pinned.name)
+        ? toolsDict[pinned.name]
+        : undefined;
     if (!tool) {
       throw refuse('unregistered_tool');
     }

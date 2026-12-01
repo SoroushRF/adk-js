@@ -488,7 +488,12 @@ export function convertToolsConfigToInteractionsFormat(
             for (const [k, v] of Object.entries(
               funcDecl.parameters.properties,
             )) {
-              props[k] = JSON.parse(JSON.stringify(v));
+              Object.defineProperty(props, k, {
+                value: JSON.parse(JSON.stringify(v)),
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
             }
             funcTool.parameters = {
               type: 'object',

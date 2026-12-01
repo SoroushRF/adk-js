@@ -112,7 +112,12 @@ export function appendTools(llmRequest: LlmRequest, tools: BaseTool[]): void {
     const declaration = tool._getDeclaration();
     if (declaration) {
       functionDeclarations.push(declaration);
-      llmRequest.toolsDict[tool.name] = tool;
+      Object.defineProperty(llmRequest.toolsDict, tool.name, {
+        value: tool,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
   }
 

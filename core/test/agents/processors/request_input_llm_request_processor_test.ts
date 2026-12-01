@@ -263,4 +263,181 @@ describe('RequestInputLlmRequestProcessor resume inputs', () => {
     // and the node does not run.
     expect(runs).toEqual([]);
   });
+
+  it.each([
+    ['__proto__', 'constructor'],
+    ['constructor', 'toString'],
+    ['toString', '__proto__'],
+  ])(
+    'resumes structured inputs with pending call id %s and interrupt id %s',
+    async (callId, interruptId) => {
+      const {tool, runs} = makeNodeTool();
+      const seenInputs: Array<Record<string, unknown> | undefined> = [];
+      class ObserverPlugin extends BasePlugin {
+        constructor() {
+          super('observer');
+        }
+        override async beforeToolCallback({
+          toolContext,
+        }: {
+          toolContext: Context;
+        }) {
+          seenInputs.push(toolContext.resumeInputs);
+          return undefined;
+        }
+      }
+
+      const events: Event[] = [
+        createEvent({
+          invocationId: 'inv-1',
+          author: AGENT_NAME,
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: callId,
+                  name: 'research',
+                  args: {topic: 'kelp'},
+                },
+              },
+            ],
+          },
+          longRunningToolIds: [callId],
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          author: AGENT_NAME,
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: interruptId,
+                  name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+                  args: {prompt: 'Which region?'},
+                },
+              },
+            ],
+          },
+          longRunningToolIds: [interruptId],
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: interruptId,
+                  name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+                  response: {region: 'Pacific'},
+                },
+              },
+            ],
+          },
+        }),
+      ];
+
+      await run(tool, events, {plugins: [new ObserverPlugin()]});
+
+      expect(runs).toEqual([{topic: 'kelp'}]);
+      expect(seenInputs).toHaveLength(1);
+      const inputs = seenInputs[0];
+      if (!inputs) {
+        expect.unreachable('Expected resumeInputs to be passed to toolContext');
+      }
+      expect(Object.getPrototypeOf(inputs)).toBeNull();
+      expect(Object.hasOwn(inputs, interruptId)).toBe(true);
+      expect(inputs[interruptId]).toEqual({region: 'Pacific'});
+      for (const other of ['__proto__', 'constructor', 'toString']) {
+        if (other !== interruptId) {
+          expect(other in inputs).toBe(false);
+          expect(inputs[other]).toBeUndefined();
+        }
+      }
+    },
+  );
+
+  it.each(['__proto__', 'constructor', 'toString'])(
+    'resumes plain-text fallback replies with prototype-named interrupt id %s',
+    async (prototypeKey) => {
+      const {tool, runs} = makeNodeTool();
+      const seenInputs: Array<Record<string, unknown> | undefined> = [];
+      class ObserverPlugin extends BasePlugin {
+        constructor() {
+          super('observer');
+        }
+        override async beforeToolCallback({
+          toolContext,
+        }: {
+          toolContext: Context;
+        }) {
+          seenInputs.push(toolContext.resumeInputs);
+          return undefined;
+        }
+      }
+
+      const events: Event[] = [
+        createEvent({
+          invocationId: 'inv-1',
+          author: AGENT_NAME,
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: prototypeKey,
+                  name: 'research',
+                  args: {topic: 'kelp'},
+                },
+              },
+            ],
+          },
+          longRunningToolIds: [prototypeKey],
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          author: AGENT_NAME,
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: prototypeKey,
+                  name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+                  args: {prompt: 'Which region?'},
+                },
+              },
+            ],
+          },
+          longRunningToolIds: [prototypeKey],
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Pacific'}]},
+        }),
+      ];
+
+      await run(tool, events, {plugins: [new ObserverPlugin()]});
+
+      expect(runs).toEqual([{topic: 'kelp'}]);
+      expect(seenInputs).toHaveLength(1);
+      const inputs = seenInputs[0];
+      if (!inputs) {
+        expect.unreachable('Expected resumeInputs to be passed to toolContext');
+      }
+      expect(Object.getPrototypeOf(inputs)).toBeNull();
+      expect(Object.hasOwn(inputs, prototypeKey)).toBe(true);
+      expect(inputs[prototypeKey]).toBe('Pacific');
+      for (const other of ['__proto__', 'constructor', 'toString']) {
+        if (other !== prototypeKey) {
+          expect(other in inputs).toBe(false);
+          expect(inputs[other]).toBeUndefined();
+        }
+      }
+    },
+  );
 });

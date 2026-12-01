@@ -45,9 +45,14 @@ export class ToolFilterRequestProcessor extends BaseLlmRequestProcessor {
       return;
     }
 
-    const toolsDict: Record<string, BaseTool> = {};
+    const toolsDict: Record<string, BaseTool> = Object.create(null);
     for (const tool of toolsList) {
-      toolsDict[tool.name] = tool;
+      Object.defineProperty(toolsDict, tool.name, {
+        value: tool,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
 
     const callbackContext = new Context({invocationContext});

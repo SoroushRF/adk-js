@@ -18,6 +18,8 @@ import {
   Outcome,
   Part,
   SafetyPolicy,
+  Schema,
+  Type,
 } from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
 import {
@@ -783,6 +785,59 @@ describe('interactions_utils', () => {
         ]);
       },
     );
+
+    it('defines prototype-named schema properties as own properties without mutating prototypes', () => {
+      const inputProperties: Record<string, Schema> = {};
+      Object.defineProperty(inputProperties, '__proto__', {
+        value: {type: Type.STRING},
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      inputProperties['constructor'] = {type: Type.INTEGER};
+      inputProperties['toString'] = {type: Type.BOOLEAN};
+
+      const config: GenerateContentConfig = {
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: 'schemaTool',
+                description: 'Tool with prototype-named properties.',
+                parameters: {
+                  type: Type.OBJECT,
+                  properties: inputProperties,
+                },
+              },
+            ],
+          },
+        ],
+      };
+
+      const result = convertToolsConfigToInteractionsFormat(config);
+      expect(result).toHaveLength(1);
+      const funcTool = result[0];
+      if (funcTool.type !== 'function') {
+        expect.unreachable('Expected converted tool to be a function tool');
+      }
+      const params: unknown = funcTool.parameters;
+      if (typeof params !== 'object' || params === null) {
+        expect.unreachable('Expected function tool parameters to be an object');
+      }
+      const properties: unknown = Reflect.get(params, 'properties');
+      if (typeof properties !== 'object' || properties === null) {
+        expect.unreachable('Expected parameters.properties to be an object');
+      }
+
+      expect(Object.getPrototypeOf(properties)).toBe(Object.prototype);
+      expect(Object.hasOwn(properties, '__proto__')).toBe(true);
+      expect(Object.hasOwn(properties, 'constructor')).toBe(true);
+      expect(Object.hasOwn(properties, 'toString')).toBe(true);
+      expect(Reflect.get(properties, 'type')).toBeUndefined();
+      expect(Reflect.get(properties, '__proto__')).toEqual({type: 'STRING'});
+      expect(Reflect.get(properties, 'constructor')).toEqual({type: 'INTEGER'});
+      expect(Reflect.get(properties, 'toString')).toEqual({type: 'BOOLEAN'});
+    });
   });
 
   describe('convertInteractionToLlmResponse', () => {
