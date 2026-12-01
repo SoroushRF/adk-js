@@ -21,7 +21,9 @@ import {isBrowser, isEnterpriseModeEnabled} from '../utils/env_aware_utils.js';
 import {logger} from '../utils/logger.js';
 import {GoogleLLMVariant} from '../utils/variant_utils.js';
 
+import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {AsyncQueue} from '../utils/async_queue.js';
+import {Aclosing} from '../utils/context_utils.js';
 import {GeminiStreamingResponseAggregator} from '../utils/streaming_utils.js';
 import {BaseLlm} from './base_llm.js';
 import {BaseLlmConnection} from './base_llm_connection.js';
@@ -180,7 +182,11 @@ export class Gemini extends BaseLlm {
   ): AsyncGenerator<LlmResponse, void> {
     await adaptComputerUseRequest(llmRequest);
     if (this.useInteractionsApi) {
-      yield* generateContentViaInteractions(this.apiClient, llmRequest, stream);
+      for await (const llmResponse of new Aclosing(
+        generateContentViaInteractions(this.apiClient, llmRequest, stream),
+      )) {
+        yield llmResponse;
+      }
       return;
     }
     this.preprocessRequest(llmRequest);
@@ -215,8 +221,12 @@ export class Gemini extends BaseLlm {
       const streamResult =
         await this.apiClient.models.generateContentStream(params);
       const aggregator = new GeminiStreamingResponseAggregator();
-      for await (const response of streamResult) {
-        yield* aggregator.processResponse(response);
+      for await (const response of toClosableAsyncIterable(streamResult)) {
+        for await (const llmResponse of new Aclosing(
+          aggregator.processResponse(response),
+        )) {
+          yield llmResponse;
+        }
       }
       const finalResponse = aggregator.close();
       if (finalResponse) {
