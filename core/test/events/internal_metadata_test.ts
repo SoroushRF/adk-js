@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {createEvent, createSession} from '@google/adk';
+import {
+  createEvent,
+  createEventActions,
+  createSession,
+  INTERNAL_STATE_PREFIX,
+} from '@google/adk';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   INTERNAL_METADATA_PREFIX,
@@ -123,6 +128,67 @@ describe('internal_metadata', () => {
       expect(result.id).toBe(event.id);
       expect(event.customMetadata).toEqual(customMetadata);
     });
+
+    it('returns an event unchanged when stateDelta has no internal keys', () => {
+      const event = createEvent({
+        actions: createEventActions({
+          stateDelta: {keep: 1, 'app:shared': 'ok', 'user:pref': 'dark'},
+        }),
+      });
+
+      expect(publicEvent(event)).toBe(event);
+    });
+
+    it('strips bare and scoped internal keys from actions.stateDelta without mutating the input', () => {
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const internalStateKey = `${INTERNAL_STATE_PREFIX}secret`;
+      const originalDelta = {
+        keep: 1,
+        [internalStateKey]: 'hidden',
+        [`app:${INTERNAL_STATE_PREFIX}appSecret`]: 'hidden',
+        [`user:${INTERNAL_STATE_PREFIX}userSecret`]: 'hidden',
+        [`temp:${INTERNAL_STATE_PREFIX}tempSecret`]: 'hidden',
+      };
+      const event = createEvent({
+        customMetadata: {keepMeta: true},
+        actions: createEventActions({stateDelta: originalDelta}),
+      });
+
+      const result = publicEvent(event);
+
+      expect(result).not.toBe(event);
+      expect(result.actions).not.toBe(event.actions);
+      expect(result.actions.stateDelta).toEqual({keep: 1});
+      expect(result.customMetadata).toBe(event.customMetadata);
+      expect(event.actions.stateDelta).toBe(originalDelta);
+      expect(Object.hasOwn(originalDelta, internalStateKey)).toBe(true);
+      expect(debugSpy).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('strips both customMetadata and actions.stateDelta when both have internal keys', () => {
+      const event = createEvent({
+        customMetadata: {keepMeta: 'yes', [INTERNAL_KEY]: 'hidden'},
+        actions: createEventActions({
+          stateDelta: {
+            keepState: 'yes',
+            [`${INTERNAL_STATE_PREFIX}token`]: 'secret',
+          },
+        }),
+      });
+
+      const result = publicEvent(event);
+
+      expect(result).not.toBe(event);
+      expect(result.customMetadata).toEqual({keepMeta: 'yes'});
+      expect(result.actions.stateDelta).toEqual({keepState: 'yes'});
+      expect(event.customMetadata).toHaveProperty(INTERNAL_KEY, 'hidden');
+      expect(event.actions.stateDelta).toHaveProperty(
+        `${INTERNAL_STATE_PREFIX}token`,
+        'secret',
+      );
+    });
   });
 
   describe('publicSession', () => {
@@ -146,10 +212,78 @@ describe('internal_metadata', () => {
     });
 
     it('returns a session without internal keys unchanged', () => {
-      const session = createSession({id: 's', appName: 'app', userId: 'u'});
+      const session = createSession({
+        id: 's',
+        appName: 'app',
+        userId: 'u',
+        state: {keep: 1, 'app:shared': true},
+      });
       session.events = [createEvent({customMetadata: {keep: 1}})];
 
       expect(publicSession(session)).toBe(session);
+    });
+
+    it('strips internal keys from session.state while preserving events reference when events are clean', () => {
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const session = createSession({
+        id: 's',
+        appName: 'app',
+        userId: 'u',
+        state: {
+          keep: 'visible',
+          [`${INTERNAL_STATE_PREFIX}hidden`]: 'secret',
+          [`app:${INTERNAL_STATE_PREFIX}appHidden`]: 'secret',
+          [`user:${INTERNAL_STATE_PREFIX}userHidden`]: 'secret',
+          [`temp:${INTERNAL_STATE_PREFIX}tempHidden`]: 'secret',
+        },
+        events: [createEvent({customMetadata: {keep: 1}})],
+      });
+
+      const result = publicSession(session);
+
+      expect(result).not.toBe(session);
+      expect(result.state).toEqual({keep: 'visible'});
+      expect(result.events).toBe(session.events);
+      expect(session.state).toHaveProperty(
+        `${INTERNAL_STATE_PREFIX}hidden`,
+        'secret',
+      );
+      expect(debugSpy).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('strips internal keys from both session.state and session.events together', () => {
+      const session = createSession({
+        id: 's',
+        appName: 'app',
+        userId: 'u',
+        state: {
+          keep: 'visible',
+          [`${INTERNAL_STATE_PREFIX}hidden`]: 'secret',
+        },
+        events: [
+          createEvent({
+            actions: createEventActions({
+              stateDelta: {
+                keepDelta: 1,
+                [`${INTERNAL_STATE_PREFIX}deltaSecret`]: 'secret',
+              },
+            }),
+          }),
+        ],
+      });
+
+      const result = publicSession(session);
+
+      expect(result).not.toBe(session);
+      expect(result.state).toEqual({keep: 'visible'});
+      expect(result.events).not.toBe(session.events);
+      expect(result.events[0].actions.stateDelta).toEqual({keepDelta: 1});
+      expect(session.events[0].actions.stateDelta).toHaveProperty(
+        `${INTERNAL_STATE_PREFIX}deltaSecret`,
+        'secret',
+      );
     });
   });
 });

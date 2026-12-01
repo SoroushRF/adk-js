@@ -5,7 +5,8 @@
  */
 
 import {describe, expect, it} from 'vitest';
-import {State} from '../../src/sessions/state.js';
+import {z} from 'zod';
+import {State, StateSchemaError} from '../../src/sessions/state.js';
 
 describe('State', () => {
   describe('update', () => {
@@ -97,6 +98,48 @@ describe('State', () => {
       expect(state.has('key')).toBe(true);
       expect(state.get('key')).toBe('v');
       expect(state.has('toString')).toBe(false);
+    });
+  });
+
+  describe('schema validation', () => {
+    const schema = z.object({
+      count: z.number(),
+    });
+
+    it('exempts ADK-internal keys in set, update, and validateDelta', () => {
+      const state = new State({}, {}, schema);
+
+      expect(() =>
+        state.set('__adk_internal_checkpoint', {step: 1}),
+      ).not.toThrow();
+      expect(() =>
+        state.update({
+          count: 2,
+          __adk_internal_meta: 'ok',
+          'temp:__adk_internal_scratch': true,
+        }),
+      ).not.toThrow();
+      expect(() =>
+        state.validateDelta({
+          count: 3,
+          __adk_internal_cursor: 'c1',
+          'app:__adk_internal_flag': true,
+          'user:__adk_internal_flag': false,
+        }),
+      ).not.toThrow();
+      expect(state.get('__adk_internal_checkpoint')).toEqual({step: 1});
+      expect(state.get('count')).toBe(2);
+    });
+
+    it('still throws StateSchemaError for undeclared non-internal keys and wrong types', () => {
+      const state = new State({}, {}, schema);
+
+      expect(() => state.set('undeclared', 'value')).toThrow(StateSchemaError);
+      expect(() => state.set('count', 'notANumber')).toThrow(StateSchemaError);
+      expect(() => state.update({undeclared: 1})).toThrow(StateSchemaError);
+      expect(() => state.validateDelta({count: 'wrong'})).toThrow(
+        StateSchemaError,
+      );
     });
   });
 });

@@ -24,6 +24,10 @@ import {
   StorageMetadata,
   StorageSession,
 } from '../../src/sessions/db/schema.js';
+import {
+  getDeltaWriteStamp,
+  recordStateWrite,
+} from '../../src/sessions/state_write_order.js';
 
 describe('DatabaseSessionService', () => {
   let service: DatabaseSessionService;
@@ -73,6 +77,197 @@ describe('DatabaseSessionService', () => {
     expect(session.id).toBe('test-session-id-2');
     expect(session.state['foo']).toBe('bar');
     expect(session.state[`${State.TEMP_PREFIX}temp`]).toBeUndefined();
+  });
+
+  describe('internal state boundaries and __proto__ hardening', () => {
+    it('strips bare and scoped ADK-internal keys in createSession while preserving them in appendEvent', async () => {
+      const session = await service.createSession({
+        appName: 'internal-app',
+        userId: 'u1',
+        sessionId: 's1',
+        state: {
+          kept: 'yes',
+          __adk_internal_bare: 'dropped',
+          'app:__adk_internal_app': 'dropped',
+          'user:__adk_internal_user': 'dropped',
+          'temp:__adk_internal_temp': 'dropped',
+        },
+      });
+
+      expect(session.state).toEqual({kept: 'yes'});
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          timestamp: Date.now(),
+          actions: createEventActions({
+            stateDelta: {
+              __adk_internal_bare: 'persisted',
+              'app:__adk_internal_app': 'app-persisted',
+              'user:__adk_internal_user': 'user-persisted',
+              'temp:__adk_internal_temp': 'ephemeral',
+            },
+          }),
+        }),
+      });
+
+      expect(session.state['temp:__adk_internal_temp']).toBe('ephemeral');
+
+      const reloaded = await service.getSession({
+        appName: 'internal-app',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      expect(reloaded?.state).toEqual({
+        kept: 'yes',
+        __adk_internal_bare: 'persisted',
+        'app:__adk_internal_app': 'app-persisted',
+        'user:__adk_internal_user': 'user-persisted',
+      });
+    });
+
+    it('strips __proto__, app:__proto__, and user:__proto__ from state and stored eventData while preserving write-order stamps', async () => {
+      const initialState = JSON.parse(
+        '{"__proto__":{"polluted":true},"app:__proto__":{"polluted":true},"user:__proto__":{"polluted":true},"safe":"init"}',
+      ) as Record<string, unknown>;
+
+      const session = await service.createSession({
+        appName: 'proto-app',
+        userId: 'u1',
+        sessionId: 's1',
+        state: initialState,
+      });
+
+      expect(session.state).toEqual({safe: 'init'});
+      expect(Object.hasOwn(session.state, '__proto__')).toBe(false);
+      expect(Object.hasOwn(session.state, 'app:__proto__')).toBe(false);
+      expect(Object.hasOwn(session.state, 'user:__proto__')).toBe(false);
+      expect('polluted' in {}).toBe(false);
+
+      const delta = JSON.parse(
+        '{"__proto__":{"polluted":true},"app:__proto__":{"polluted":true},"user:__proto__":{"polluted":true},"safe":"updated"}',
+      ) as Record<string, unknown>;
+      recordStateWrite(session.state, delta, 'safe');
+      const expectedStamp = getDeltaWriteStamp(delta, 'safe');
+
+      const event = createEvent({
+        timestamp: Date.now(),
+        actions: createEventActions({stateDelta: delta}),
+      });
+      await service.appendEvent({session, event});
+
+      expect(getDeltaWriteStamp(event.actions.stateDelta, 'safe')).toBe(
+        expectedStamp,
+      );
+      expect('polluted' in {}).toBe(false);
+
+      const reloaded = await service.getSession({
+        appName: 'proto-app',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      expect(reloaded).toBeDefined();
+      if (!reloaded) {
+        throw new Error('Expected session to be reloaded');
+      }
+      expect(reloaded.state).toEqual({safe: 'updated'});
+      expect(Object.hasOwn(reloaded.state, '__proto__')).toBe(false);
+      expect(Object.hasOwn(reloaded.state, 'app:__proto__')).toBe(false);
+      expect(Object.hasOwn(reloaded.state, 'user:__proto__')).toBe(false);
+
+      const persistedDelta = reloaded.events[0]?.actions.stateDelta;
+      expect(persistedDelta).toBeDefined();
+      if (!persistedDelta) {
+        throw new Error('Expected persisted event stateDelta to be defined');
+      }
+      expect(persistedDelta).toEqual({safe: 'updated'});
+      expect(Object.hasOwn(persistedDelta, '__proto__')).toBe(false);
+      expect(Object.hasOwn(persistedDelta, 'app:__proto__')).toBe(false);
+      expect(Object.hasOwn(persistedDelta, 'user:__proto__')).toBe(false);
+    });
+
+    it('preserves legitimate constructor and prototype keys across createSession and appendEvent', async () => {
+      const session = await service.createSession({
+        appName: 'ctor-app',
+        userId: 'u1',
+        sessionId: 's1',
+        state: {
+          constructor: 'sessionCtor',
+          prototype: 'sessionProto',
+          'app:constructor': 'appCtor',
+          'user:prototype': 'userProto',
+        },
+      });
+
+      expect(session.state).toEqual({
+        constructor: 'sessionCtor',
+        prototype: 'sessionProto',
+        'app:constructor': 'appCtor',
+        'user:prototype': 'userProto',
+      });
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          timestamp: Date.now(),
+          actions: createEventActions({
+            stateDelta: {
+              constructor: 'sessionCtor2',
+              'app:prototype': 'appProto2',
+              'user:constructor': 'userCtor2',
+            },
+          }),
+        }),
+      });
+
+      const reloaded = await service.getSession({
+        appName: 'ctor-app',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      expect(reloaded?.state).toEqual({
+        constructor: 'sessionCtor2',
+        prototype: 'sessionProto',
+        'app:constructor': 'appCtor',
+        'app:prototype': 'appProto2',
+        'user:prototype': 'userProto',
+        'user:constructor': 'userCtor2',
+      });
+      expect(Object.prototype.constructor).toBe(Object);
+    });
+
+    it('isolates user state in listSessions for __proto__ and toString userIds', async () => {
+      await service.createSession({
+        appName: 'list-isolation-app',
+        userId: '__proto__',
+        sessionId: 'proto-sess',
+        state: {'user:secret': 'proto-secret'},
+      });
+      await service.createSession({
+        appName: 'list-isolation-app',
+        userId: 'toString',
+        sessionId: 'tostring-sess',
+        state: {normal: 'v'},
+      });
+      await service.createSession({
+        appName: 'list-isolation-app',
+        userId: 'victim',
+        sessionId: 'victim-sess',
+        state: {normal: 'victim-val'},
+      });
+
+      const response = await service.listSessions({
+        appName: 'list-isolation-app',
+      });
+
+      const byUser = new Map(response.sessions.map((s) => [s.userId, s]));
+      expect(byUser.get('__proto__')?.state).toEqual({
+        'user:secret': 'proto-secret',
+      });
+      expect(byUser.get('toString')?.state).toEqual({normal: 'v'});
+      expect(byUser.get('victim')?.state).toEqual({normal: 'victim-val'});
+      expect('secret' in {}).toBe(false);
+    });
   });
 
   it('should get a session', async () => {

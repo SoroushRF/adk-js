@@ -101,6 +101,50 @@ describe('InMemorySessionService', () => {
       expect(session.state).toHaveProperty('normalKey', 'value');
       expect(session.state).not.toHaveProperty(`${State.TEMP_PREFIX}tempKey`);
     });
+
+    it('strips bare and scoped ADK-internal state keys while appendEvent preserves them', async () => {
+      const appName = 'test-app';
+      const userId = 'test-user';
+      const session = await service.createSession({
+        appName,
+        userId,
+        state: {
+          normalKey: 'kept',
+          __adk_internal_bare: 'dropped',
+          'app:__adk_internal_app': 'dropped',
+          'user:__adk_internal_user': 'dropped',
+          'temp:__adk_internal_temp': 'dropped',
+        },
+      });
+
+      expect(session.state).toEqual({normalKey: 'kept'});
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          timestamp: Date.now(),
+          actions: createEventActions({
+            stateDelta: {
+              __adk_internal_bare: 'from-adk',
+              'app:__adk_internal_app': 'app-from-adk',
+              'user:__adk_internal_user': 'user-from-adk',
+            },
+          }),
+        }),
+      });
+
+      const reloaded = await service.getSession({
+        appName,
+        userId,
+        sessionId: session.id,
+      });
+      expect(reloaded?.state).toEqual({
+        normalKey: 'kept',
+        __adk_internal_bare: 'from-adk',
+        'app:__adk_internal_app': 'app-from-adk',
+        'user:__adk_internal_user': 'user-from-adk',
+      });
+    });
   });
 
   describe('getSession', () => {

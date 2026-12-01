@@ -20,6 +20,7 @@ import {
   mergeStates,
   trimTempState,
 } from './base_session_service.js';
+import {withoutInternalState} from './internal_state.js';
 import {createSession, Session} from './session.js';
 import {State} from './state.js';
 
@@ -71,7 +72,10 @@ export class InMemorySessionService extends BaseSessionService {
     state,
     sessionId,
   }: CreateSessionRequest): Promise<Session> {
-    const filteredState = state ? trimTempState(state) : undefined;
+    const cleanedState = withoutInternalState(state);
+    const filteredState = cleanedState
+      ? trimTempState(cleanedState)
+      : undefined;
     const session = createSession({
       // Surrounding whitespace is dropped so that a later lookup by the bare
       // id finds the session, and a blank id gets a generated one.

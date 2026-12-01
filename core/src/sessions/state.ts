@@ -5,6 +5,7 @@
  */
 
 import {objectSchemaFields, SchemaLike} from '../utils/schema.js';
+import {isInternalStateKey} from './internal_state.js';
 import {recordStateWrite} from './state_write_order.js';
 
 /** Raised when a state mutation violates the declared state schema. */
@@ -37,7 +38,8 @@ export class State {
     private delta: Record<string, unknown> = {},
     /**
      * Declares the keys this state may hold and their types. When set, every
-     * mutation is checked against it; prefixed keys are exempt.
+     * mutation is checked against it; prefixed and ADK-internal keys are
+     * exempt.
      */
     readonly schema?: SchemaLike,
   ) {}
@@ -59,11 +61,16 @@ export class State {
    * match the declared type.
    *
    * Prefixed keys (`app:`, `user:`, `temp:`, or any other namespace) belong to
-   * a scope wider than this state and are never validated — the same carve-out
-   * adk-python makes.
+   * a scope wider than this state and are never validated. ADK-internal keys
+   * (`__adk_internal_*`) are also exempt so internal control-plane writes do
+   * not fail user-defined state schemas.
    */
   private validate(key: string, value: unknown): void {
-    if (this.schema === undefined || key.includes(':')) {
+    if (
+      this.schema === undefined ||
+      key.includes(':') ||
+      isInternalStateKey(key)
+    ) {
       return;
     }
     const fields = objectSchemaFields(this.schema);
