@@ -8,8 +8,11 @@ import {
   BaseTool,
   BaseToolset,
   Context,
+  createSession,
   InvocationContext,
+  LlmAgent,
   LlmRequest,
+  PluginManager,
   ReadonlyContext,
   Skill,
   SkillToolset,
@@ -315,6 +318,68 @@ describe('skill_toolset', () => {
       const tools2 = await toolset.getTools(context);
       expect(tools2.map((t) => t.name)).toContain('cached_tool');
       expect(mockInnerGetTools).toHaveBeenCalledTimes(1);
+    });
+
+    it('resolves additional tools from BaseToolset with toolNamePrefix applied', async () => {
+      class AddTool extends BaseTool {
+        constructor() {
+          super({name: 'add', description: 'adds numbers'});
+        }
+        _getDeclaration() {
+          return {name: this.name, description: this.description};
+        }
+        async runAsync() {
+          return {sum: 3};
+        }
+      }
+
+      class MathToolset extends BaseToolset {
+        constructor() {
+          super({toolNamePrefix: 'math'});
+        }
+        override async getTools() {
+          return [new AddTool()];
+        }
+      }
+
+      const skillWithPrefixedTools: Skill = {
+        frontmatter: {
+          name: 'skill-with-prefixed-tools',
+          description: 'desc',
+          metadata: {
+            adk_additional_tools: ['math_add'],
+          },
+        },
+        instructions: 'instructions',
+      };
+
+      const toolset = new SkillToolset([skillWithPrefixedTools], {
+        additionalTools: [new MathToolset()],
+      });
+
+      const context = new ReadonlyContext(
+        new InvocationContext({
+          invocationId: 'inv-skill-prefixed',
+          agent: new LlmAgent({
+            name: 'test-agent',
+            model: 'gemini-flash-latest',
+          }),
+          session: createSession({
+            id: 'session-skill-prefixed',
+            appName: 'testApp',
+            userId: 'testUser',
+            state: {
+              '_adk_activated_skill_test-agent': ['skill-with-prefixed-tools'],
+            },
+          }),
+          pluginManager: new PluginManager(),
+        }),
+      );
+
+      const tools = await toolset.getTools(context);
+      const toolNames = tools.map((t) => t.name);
+      expect(toolNames).toContain('math_add');
+      expect(toolNames).not.toContain('add');
     });
 
     describe('SkillToolset close', () => {
