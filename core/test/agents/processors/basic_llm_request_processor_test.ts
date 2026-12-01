@@ -13,6 +13,7 @@ import {
   FunctionTool,
   Gemini,
   InvocationContext,
+  LiveRequestQueue,
   LlmAgent,
   LLMRegistry,
   LlmRequest,
@@ -294,6 +295,119 @@ describe('BasicLlmRequestProcessor', () => {
       vi.stubEnv(VERTEX_ENV_VAR, undefined);
 
       const llmRequest = await runWithOutputSchemaAndTools('gemini-2.5-flash');
+
+      expect(llmRequest.config?.responseSchema).toBeUndefined();
+      expect(llmRequest.config?.responseMimeType).toBeUndefined();
+    });
+
+    it('should not set outputSchema when agent has subAgents and no tools outside Vertex AI', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+
+      const childAgent = new LlmAgent({
+        name: 'childAgent',
+        model: new TestLlmModel({model: 'gemini-2.5-flash'}),
+      });
+      const agent = new LlmAgent({
+        name: 'routerAgent',
+        model: new TestLlmModel({model: 'gemini-2.5-flash'}),
+        outputSchema: OUTPUT_SCHEMA,
+        subAgents: [childAgent],
+      });
+      const llmRequest = makeLlmRequest();
+
+      await runProcessor(createMockInvocationContext(agent), llmRequest);
+
+      expect(llmRequest.config?.responseSchema).toBeUndefined();
+      expect(llmRequest.config?.responseMimeType).toBeUndefined();
+    });
+
+    it('should set outputSchema when agent has subAgents and no tools on Vertex AI Gemini 2.0+', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, 'true');
+
+      const childAgent = new LlmAgent({
+        name: 'childAgent',
+        model: new TestLlmModel({model: 'gemini-2.5-flash'}),
+      });
+      const agent = new LlmAgent({
+        name: 'routerAgent',
+        model: new TestLlmModel({model: 'gemini-2.5-flash'}),
+        outputSchema: OUTPUT_SCHEMA,
+        subAgents: [childAgent],
+      });
+      const llmRequest = makeLlmRequest();
+
+      await runProcessor(createMockInvocationContext(agent), llmRequest);
+
+      expect(llmRequest.config?.responseSchema).toBeDefined();
+      expect(llmRequest.config?.responseMimeType).toBe('application/json');
+    });
+
+    it('should not set outputSchema in config when liveRequestQueue is present', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, 'true');
+
+      const agent = new LlmAgent({
+        name: 'liveSchemaAgent',
+        model: new TestLlmModel({model: 'gemini-2.5-flash'}),
+        outputSchema: OUTPUT_SCHEMA,
+      });
+      const liveRequestQueue = new LiveRequestQueue();
+      liveRequestQueue.close();
+      const invocationContext = new InvocationContext({
+        invocationId: 'inv-live-basic',
+        agent,
+        session: createSession({
+          id: 'sess-live-basic',
+          events: [],
+          appName: 'test-app',
+          userId: 'test-user',
+        }),
+        liveRequestQueue,
+        pluginManager: new PluginManager([]),
+      });
+      const llmRequest = makeLlmRequest();
+
+      await runProcessor(invocationContext, llmRequest);
+
+      expect(llmRequest.config?.responseSchema).toBeUndefined();
+      expect(llmRequest.config?.responseMimeType).toBeUndefined();
+    });
+
+    it('should not set outputSchema in config when runConfig.supportCfc is true', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, 'true');
+
+      const agent = new LlmAgent({
+        name: 'cfcSchemaAgent',
+        model: new TestLlmModel({model: 'gemini-2.5-flash'}),
+        outputSchema: OUTPUT_SCHEMA,
+      });
+      const invocationContext = createMockInvocationContext(
+        agent,
+        createRunConfig({supportCfc: true}),
+      );
+      const llmRequest = makeLlmRequest();
+
+      await runProcessor(invocationContext, llmRequest);
+
+      expect(llmRequest.config?.responseSchema).toBeUndefined();
+      expect(llmRequest.config?.responseMimeType).toBeUndefined();
+    });
+
+    it('should not set outputSchema in config when toolsDict already contains tools outside Vertex AI', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+
+      const agent = new LlmAgent({
+        name: 'prepopulatedToolsAgent',
+        model: new TestLlmModel({model: 'gemini-2.5-flash'}),
+        outputSchema: OUTPUT_SCHEMA,
+      });
+      const llmRequest = makeLlmRequest();
+      llmRequest.toolsDict['customTool'] = new FunctionTool({
+        name: 'customTool',
+        description: 'Pre-populated tool',
+        execute: () => 'ok',
+      });
+
+      await runProcessor(createMockInvocationContext(agent), llmRequest);
 
       expect(llmRequest.config?.responseSchema).toBeUndefined();
       expect(llmRequest.config?.responseMimeType).toBeUndefined();
