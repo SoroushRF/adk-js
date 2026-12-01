@@ -26,6 +26,7 @@ import {BaseAgent, BaseAgentConfig} from '../agents/base_agent.js';
 import {InvocationContext} from '../agents/invocation_context.js';
 import {Event as AdkEvent, createEvent} from '../events/event.js';
 import {propagateTraceContext} from '../telemetry/api/instrumentation.js';
+import {Aclosing} from '../utils/context_utils.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
 import {getErrorMessage} from '../utils/error_utils.js';
 import {fetchWithTimeout} from '../utils/fetch_utils.js';
@@ -381,7 +382,9 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
         ? this.card.capabilities?.streaming !== false
         : true;
       if (useStreaming) {
-        for await (const chunk of this.client!.sendMessageStream(params)) {
+        for await (const chunk of new Aclosing(
+          this.client!.sendMessageStream(params),
+        )) {
           logger.debug(buildA2AResponseLog(chunk));
 
           if (this.a2aConfig.afterRequestCallbacks) {

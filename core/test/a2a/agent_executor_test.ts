@@ -848,4 +848,142 @@ describe('A2AAgentExecutor', () => {
       );
     });
   });
+
+  describe('async generator cleanup', () => {
+    it('closes runner.runAsync with return(undefined) and publishes failed status when next() rejects', async () => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'stream-err-context',
+          userId: 'A2A_USER_stream-err-context',
+          appName: 'test-app',
+        }),
+      );
+
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<AdkEvent, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const customGenerator: AsyncGenerator<AdkEvent, void, void> = {
+        next: async () => {
+          throw new Error('stream next failed');
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+
+      vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: () => customGenerator,
+        } as unknown as Runner;
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+      });
+      await executor.execute(
+        createRequestContext({
+          contextId: 'stream-err-context',
+          taskId: 'stream-err-task',
+        }),
+        mockEventBus,
+      );
+
+      expect(returnSpy).toHaveBeenCalledTimes(1);
+      expect(returnSpy).toHaveBeenCalledWith(undefined);
+      const lastPublished = mockEventBus.publish.mock.calls.at(
+        -1,
+      )?.[0] as TaskStatusUpdateEvent;
+      expect(lastPublished.kind).toBe('status-update');
+      expect(lastPublished.final).toBe(true);
+      expect(lastPublished.status.state).toBe('failed');
+      const firstPart = lastPublished.status.message?.parts[0] as
+        TextPart | undefined;
+      expect(firstPart?.text).toContain('stream next failed');
+    });
+
+    it('closes runner.runAsync with return(undefined) and publishes failed status when afterEventCallback throws', async () => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'callback-err-context',
+          userId: 'A2A_USER_callback-err-context',
+          appName: 'test-app',
+        }),
+      );
+
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<AdkEvent, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      let yielded = false;
+      const customGenerator: AsyncGenerator<AdkEvent, void, void> = {
+        next: async () => {
+          if (yielded) {
+            return {value: undefined, done: true};
+          }
+          yielded = true;
+          return {
+            value: createEvent({
+              author: 'model',
+              content: {role: 'model', parts: [{text: 'chunk-1'}]},
+              partial: false,
+              actions: createEventActions(),
+            }),
+            done: false,
+          };
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+
+      vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: () => customGenerator,
+        } as unknown as Runner;
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+        afterEventCallback: async () => {
+          throw new Error('afterEvent callback failed');
+        },
+      });
+      await executor.execute(
+        createRequestContext({
+          contextId: 'callback-err-context',
+          taskId: 'callback-err-task',
+        }),
+        mockEventBus,
+      );
+
+      expect(returnSpy).toHaveBeenCalledTimes(1);
+      expect(returnSpy).toHaveBeenCalledWith(undefined);
+      const lastPublished = mockEventBus.publish.mock.calls.at(
+        -1,
+      )?.[0] as TaskStatusUpdateEvent;
+      expect(lastPublished.kind).toBe('status-update');
+      expect(lastPublished.final).toBe(true);
+      expect(lastPublished.status.state).toBe('failed');
+      const firstPart = lastPublished.status.message?.parts[0] as
+        TextPart | undefined;
+      expect(firstPart?.text).toContain('afterEvent callback failed');
+    });
+  });
 });
