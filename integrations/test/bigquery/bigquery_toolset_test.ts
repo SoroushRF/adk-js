@@ -4,27 +4,56 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {type Context, State} from '@google/adk';
+import {
+  Context,
+  createSession,
+  InvocationContext,
+  isGoogleTool,
+  LlmAgent,
+  PluginManager,
+} from '@google/adk';
 import {
   BigQueryCredentialsConfig,
+  BigQueryTool,
   BigQueryToolConfig,
   BigQueryToolset,
   isBigQueryTool,
+  isBigQueryToolConfig,
   isBigQueryToolset,
   WriteMode,
 } from '@google/adk-integrations';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {BigQueryClient} from '../../src/bigquery/client.js';
 
-function createMockToolContext(): Context {
-  return {
-    getAuthResponse: vi.fn(() => undefined),
-    requestCredential: vi.fn(),
-    requestConfirmation: vi.fn(),
-    actions: {},
-    state: new State(),
-  } as unknown as Context;
+let nextToolsetSessionId = 1;
+
+function createMockToolContext(
+  initialState: Record<string, unknown> = {},
+  abortSignal?: AbortSignal,
+): Context {
+  const sessionNum = nextToolsetSessionId++;
+  const session = createSession({
+    id: `session-bq-toolset-${sessionNum}`,
+    appName: 'testApp',
+    userId: 'testUser',
+    state: {...initialState},
+  });
+  const invocationContext = new InvocationContext({
+    invocationId: `inv-bq-toolset-${sessionNum}`,
+    agent: new LlmAgent({
+      name: 'testAgent',
+      model: 'gemini-flash-latest',
+    }),
+    session,
+    pluginManager: new PluginManager(),
+    abortSignal,
+  });
+  const context = new Context({invocationContext, functionCallId: 'fc-1'});
+  vi.spyOn(context, 'getAuthResponse').mockReturnValue(undefined);
+  vi.spyOn(context, 'requestCredential').mockImplementation(() => {});
+  vi.spyOn(context, 'requestConfirmation');
+  return context;
 }
 
 const ALL_TOOL_NAMES = [
@@ -44,6 +73,10 @@ function createCredentialsConfig(): BigQueryCredentialsConfig {
 }
 
 describe('BigQueryToolset', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('identifies BigQueryToolset instances via isBigQueryToolset', () => {
     const toolset = new BigQueryToolset();
     expect(isBigQueryToolset(toolset)).toBe(true);
@@ -64,7 +97,9 @@ describe('BigQueryToolset', () => {
 
     const tools = await toolset.getTools();
     expect(tools).toHaveLength(6);
+    expect(tools.every((tool) => isGoogleTool(tool))).toBe(true);
     expect(tools.every((tool) => isBigQueryTool(tool))).toBe(true);
+    expect(tools.every((tool) => tool instanceof BigQueryTool)).toBe(true);
     expect(new Set(tools.map((tool) => tool.name))).toEqual(
       new Set(ALL_TOOL_NAMES),
     );
@@ -87,6 +122,7 @@ describe('BigQueryToolset', () => {
 
       const tools = await toolset.getTools();
       expect(tools).toHaveLength(selectedTools.length);
+      expect(tools.every((tool) => isGoogleTool(tool))).toBe(true);
       expect(tools.every((tool) => isBigQueryTool(tool))).toBe(true);
       expect(new Set(tools.map((tool) => tool.name))).toEqual(
         new Set(selectedTools),
@@ -122,6 +158,8 @@ describe('BigQueryToolset', () => {
 
       const tools = await toolset.getTools();
       expect(tools).toHaveLength(returnedTools.length);
+      expect(tools.every((tool) => isGoogleTool(tool))).toBe(true);
+      expect(tools.every((tool) => isBigQueryTool(tool))).toBe(true);
       expect(new Set(tools.map((tool) => tool.name))).toEqual(
         new Set(returnedTools),
       );
@@ -421,5 +459,237 @@ describe('BigQueryToolset', () => {
       projectId: 'my_project',
       maxResults: 50,
     });
+  });
+
+  it('assigns toolset toolConfig to returned BigQueryTool toolConfig and toolSettings', async () => {
+    const defaultToolset = new BigQueryToolset();
+    const defaultTools = await defaultToolset.getTools();
+    for (const tool of defaultTools) {
+      if (!isBigQueryTool(tool) || !isGoogleTool(tool)) {
+        throw new Error(
+          `Expected BigQueryTool and GoogleTool for ${tool.name}`,
+        );
+      }
+      expect(tool.toolSettings).toBe(defaultToolset.toolConfig);
+      expect(tool.toolConfig).toBe(defaultToolset.toolConfig);
+      expect(isBigQueryToolConfig(tool.toolSettings)).toBe(true);
+      if (isBigQueryToolConfig(tool.toolSettings)) {
+        expect(tool.toolSettings.writeMode).toBe(WriteMode.BLOCKED);
+        expect(tool.toolSettings.maxQueryResultRows).toBe(50);
+      }
+    }
+
+    const customConfig = new BigQueryToolConfig({
+      writeMode: WriteMode.ALLOWED,
+      maxQueryResultRows: 12,
+    });
+    const customToolset = new BigQueryToolset({toolConfig: customConfig});
+    const customTools = await customToolset.getTools();
+    for (const tool of customTools) {
+      if (!isBigQueryTool(tool) || !isGoogleTool(tool)) {
+        throw new Error(
+          `Expected BigQueryTool and GoogleTool for ${tool.name}`,
+        );
+      }
+      expect(tool.toolSettings).toBe(customConfig);
+      expect(tool.toolConfig).toBe(customConfig);
+    }
+  });
+
+  it('applies toolConfig.maxQueryResultRows to ask_data_insights and execute_sql through BigQueryToolset', async () => {
+    const streamBody = [
+      '[{',
+      '"systemMessage": {"data": {"result": {"data": [{"id": 1}, {"id": 2}, {"id": 3}], "schema": {"fields": [{"name": "id"}]}}}}',
+      '}]',
+    ].join('\n');
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(streamBody, {status: 200}));
+    vi.spyOn(BigQueryClient.prototype, 'dryRun').mockResolvedValue({
+      statementType: 'SELECT',
+    });
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue([{id: 1}, {id: 2}]);
+
+    const toolset = new BigQueryToolset({
+      credentialsConfig: new BigQueryCredentialsConfig({
+        externalAccessTokenKey: 'bqToken',
+      }),
+      toolConfig: {maxQueryResultRows: 2},
+    });
+    const tools = await toolset.getTools();
+    const askDataInsightsTool = tools.find(
+      (t) => t.name === 'ask_data_insights',
+    );
+    const executeSqlTool = tools.find((t) => t.name === 'execute_sql');
+    if (!askDataInsightsTool || !executeSqlTool) {
+      throw new Error('Expected ask_data_insights and execute_sql tools');
+    }
+
+    const toolContext = createMockToolContext({bqToken: 'token-123'});
+
+    const insightsResult = await askDataInsightsTool.runAsync({
+      args: {
+        project_id: 'my-project',
+        user_query_with_context: 'List top rows',
+        table_references: [
+          {projectId: 'my-project', datasetId: 'sales', tableId: 'orders'},
+        ],
+      },
+      toolContext,
+    });
+
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(insightsResult).toEqual({
+      status: 'SUCCESS',
+      response: [
+        {
+          'Data Retrieved': {
+            headers: ['id'],
+            rows: [[1], [2]],
+            summary: 'Showing the first 2 of 3 total rows.',
+          },
+        },
+      ],
+    });
+
+    const sqlResult = await executeSqlTool.runAsync({
+      args: {
+        project_id: 'my-project',
+        query: 'SELECT id FROM sales.orders',
+      },
+      toolContext,
+    });
+    expect(querySpy).toHaveBeenCalledWith({
+      query: 'SELECT id FROM sales.orders',
+      projectId: 'my-project',
+      maxResults: 2,
+    });
+    expect(sqlResult).toEqual({
+      status: 'SUCCESS',
+      rows: [{id: 1}, {id: 2}],
+      result_is_likely_truncated: true,
+    });
+  });
+
+  it('forwards toolNamePrefix for getToolsWithPrefix while keeping canonical getTools names', async () => {
+    vi.spyOn(BigQueryClient.prototype, 'listDatasets').mockResolvedValue([
+      {datasetId: 'dsOne'},
+    ]);
+
+    const toolset = new BigQueryToolset({
+      toolFilter: ['list_dataset_ids', 'execute_sql'],
+      toolNamePrefix: 'analytics',
+    });
+    expect(toolset.toolNamePrefix).toBe('analytics');
+
+    const unprefixed = await toolset.getTools();
+    expect(unprefixed.map((tool) => tool.name)).toEqual([
+      'list_dataset_ids',
+      'execute_sql',
+    ]);
+
+    const prefixed = await toolset.getToolsWithPrefix();
+    expect(prefixed.map((tool) => tool.name)).toEqual([
+      'analytics_list_dataset_ids',
+      'analytics_execute_sql',
+    ]);
+    expect(prefixed[0]?._getDeclaration()?.name).toBe(
+      'analytics_list_dataset_ids',
+    );
+    expect(prefixed[1]?._getDeclaration()?.name).toBe('analytics_execute_sql');
+    expect(prefixed.every((tool) => isGoogleTool(tool))).toBe(true);
+    expect(prefixed.every((tool) => isBigQueryTool(tool))).toBe(true);
+
+    const listTool = prefixed[0];
+    if (!listTool) {
+      throw new Error('Expected prefixed list_dataset_ids tool');
+    }
+    await expect(
+      listTool.runAsync({
+        args: {project_id: 'myProject'},
+        toolContext: createMockToolContext(),
+      }),
+    ).resolves.toEqual(['dsOne']);
+  });
+
+  it('rethrows invocation cancellation errors from BigQueryToolset tools', async () => {
+    const toolset = new BigQueryToolset({
+      credentialsConfig: new BigQueryCredentialsConfig({
+        externalAccessTokenKey: 'bqToken',
+      }),
+    });
+    const tools = await toolset.getTools();
+    const listTool = tools.find((tool) => tool.name === 'list_dataset_ids');
+    const sqlTool = tools.find((tool) => tool.name === 'execute_sql');
+    const insightsTool = tools.find(
+      (tool) => tool.name === 'ask_data_insights',
+    );
+    if (!listTool || !sqlTool || !insightsTool) {
+      throw new Error(
+        'Expected list_dataset_ids, execute_sql, ask_data_insights',
+      );
+    }
+
+    const listController = new AbortController();
+    const listReason = new DOMException('Cancelled metadata', 'AbortError');
+    vi.spyOn(BigQueryClient.prototype, 'listDatasets').mockImplementation(
+      async () => {
+        listController.abort(listReason);
+        throw listController.signal.reason;
+      },
+    );
+    await expect(
+      listTool.runAsync({
+        args: {project_id: 'myProject'},
+        toolContext: createMockToolContext(
+          {bqToken: 'token-123'},
+          listController.signal,
+        ),
+      }),
+    ).rejects.toBe(listReason);
+
+    const sqlController = new AbortController();
+    const sqlReason = new DOMException('Cancelled SQL', 'AbortError');
+    vi.spyOn(BigQueryClient.prototype, 'dryRun').mockResolvedValue({
+      statementType: 'SELECT',
+    });
+    vi.spyOn(BigQueryClient.prototype, 'query').mockImplementation(async () => {
+      sqlController.abort(sqlReason);
+      throw sqlController.signal.reason;
+    });
+    await expect(
+      sqlTool.runAsync({
+        args: {project_id: 'myProject', query: 'SELECT 1'},
+        toolContext: createMockToolContext(
+          {bqToken: 'token-123'},
+          sqlController.signal,
+        ),
+      }),
+    ).rejects.toBe(sqlReason);
+
+    const insightsController = new AbortController();
+    const insightsReason = new DOMException('Cancelled insights', 'AbortError');
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      expect(init?.signal).toBe(insightsController.signal);
+      insightsController.abort(insightsReason);
+      throw insightsController.signal.reason;
+    });
+    await expect(
+      insightsTool.runAsync({
+        args: {
+          project_id: 'myProject',
+          user_query_with_context: 'Summarize sales',
+          table_references: [
+            {projectId: 'myProject', datasetId: 'sales', tableId: 'orders'},
+          ],
+        },
+        toolContext: createMockToolContext(
+          {bqToken: 'token-123'},
+          insightsController.signal,
+        ),
+      }),
+    ).rejects.toBe(insightsReason);
   });
 });

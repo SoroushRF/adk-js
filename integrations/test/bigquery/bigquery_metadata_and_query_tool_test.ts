@@ -4,7 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {type Context, createSession, State} from '@google/adk';
+import {
+  Context,
+  createSession,
+  GoogleTool,
+  InvocationContext,
+  LlmAgent,
+  PluginManager,
+} from '@google/adk';
 import {
   BIGQUERY_USER_AGENT,
   type BigQueryAuthClient,
@@ -23,6 +30,7 @@ import {
   listTableIds,
   WriteMode,
 } from '@google/adk-integrations';
+import {type Schema, Type} from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import type {
@@ -34,24 +42,29 @@ import type {
 function createSessionToolContext(
   sessionId: string,
   initialState: Record<string, unknown> = {},
-  options: {appName?: string; userId?: string} = {},
+  options: {appName?: string; userId?: string; abortSignal?: AbortSignal} = {},
 ): Context {
   const session = createSession({
     id: sessionId,
     appName: options.appName ?? 'test_app',
     userId: options.userId ?? 'test_user',
-    state: initialState,
+    state: {...initialState},
   });
-  return {
-    invocationContext: {session},
-    sessionId: session.id,
-    userId: session.userId,
-    state: new State(session.state),
-    actions: {},
-    getAuthResponse: vi.fn(() => undefined),
-    requestCredential: vi.fn(),
-    requestConfirmation: vi.fn(),
-  } as unknown as Context;
+  const invocationContext = new InvocationContext({
+    invocationId: `inv-${sessionId}`,
+    agent: new LlmAgent({
+      name: 'testAgent',
+      model: 'gemini-flash-latest',
+    }),
+    session,
+    pluginManager: new PluginManager(),
+    abortSignal: options.abortSignal,
+  });
+  const context = new Context({invocationContext, functionCallId: 'fc-1'});
+  vi.spyOn(context, 'getAuthResponse').mockReturnValue(undefined);
+  vi.spyOn(context, 'requestCredential').mockImplementation(() => {});
+  vi.spyOn(context, 'requestConfirmation');
+  return context;
 }
 
 vi.mock('@google-cloud/bigquery', () => {
@@ -765,6 +778,123 @@ describe('BigQuery metadata tools', () => {
       error_details: 'Table not found',
     });
   });
+
+  it.each([
+    {
+      toolName: 'listDatasetIds',
+      methodName: 'listDatasets' as const,
+      invoke: (ctx: Context) =>
+        listDatasetIds(
+          {project_id: 'myProject', credentials: mockCredentials},
+          ctx,
+        ),
+    },
+    {
+      toolName: 'getDatasetInfo',
+      methodName: 'getDataset' as const,
+      invoke: (ctx: Context) =>
+        getDatasetInfo(
+          {
+            project_id: 'myProject',
+            dataset_id: 'myDataset',
+            credentials: mockCredentials,
+          },
+          ctx,
+        ),
+    },
+    {
+      toolName: 'listTableIds',
+      methodName: 'listTables' as const,
+      invoke: (ctx: Context) =>
+        listTableIds(
+          {
+            project_id: 'myProject',
+            dataset_id: 'myDataset',
+            credentials: mockCredentials,
+          },
+          ctx,
+        ),
+    },
+    {
+      toolName: 'getTableInfo',
+      methodName: 'getTable' as const,
+      invoke: (ctx: Context) =>
+        getTableInfo(
+          {
+            project_id: 'myProject',
+            dataset_id: 'myDataset',
+            table_id: 'myTable',
+            credentials: mockCredentials,
+          },
+          ctx,
+        ),
+    },
+  ])(
+    'rethrows pre-aborted and in-flight cancellation errors in $toolName',
+    async ({toolName, methodName, invoke}) => {
+      const preAbortedController = new AbortController();
+      const preReason = new DOMException(
+        `Pre-aborted ${toolName}`,
+        'AbortError',
+      );
+      preAbortedController.abort(preReason);
+      const preSpy = vi.spyOn(BigQueryClient.prototype, methodName);
+      await expect(
+        invoke(
+          createSessionToolContext(
+            `pre-abort-${toolName}`,
+            {},
+            {
+              abortSignal: preAbortedController.signal,
+            },
+          ),
+        ),
+      ).rejects.toBe(preReason);
+      expect(preSpy).not.toHaveBeenCalled();
+
+      const inFlightController = new AbortController();
+      const inFlightReason = new DOMException(
+        `In-flight ${toolName}`,
+        'AbortError',
+      );
+      preSpy.mockImplementation(async () => {
+        inFlightController.abort(inFlightReason);
+        throw new Error('wrapped cancellation', {
+          cause: inFlightController.signal.reason,
+        });
+      });
+      await expect(
+        invoke(
+          createSessionToolContext(
+            `in-flight-${toolName}`,
+            {},
+            {
+              abortSignal: inFlightController.signal,
+            },
+          ),
+        ),
+      ).rejects.toThrow('wrapped cancellation');
+
+      const activeController = new AbortController();
+      preSpy.mockRejectedValue(
+        new DOMException('SDK timeout abort', 'AbortError'),
+      );
+      await expect(
+        invoke(
+          createSessionToolContext(
+            `non-aborted-${toolName}`,
+            {},
+            {
+              abortSignal: activeController.signal,
+            },
+          ),
+        ),
+      ).resolves.toEqual({
+        status: 'ERROR',
+        error_details: 'SDK timeout abort',
+      });
+    },
+  );
 });
 
 describe('executeSql query tool', () => {
@@ -1673,6 +1803,335 @@ describe('executeSql query tool', () => {
       expect(capturedClientOptions?.['authClient']).toBeDefined();
     },
   );
+
+  it('respects settings.maxQueryResultRows and settings.writeMode', async () => {
+    const tenRows = Array.from({length: 10}, (_, index) => ({id: index}));
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({statementType: 'SELECT'});
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue(tenRows);
+
+    const limitedResult = await executeSql({
+      project_id: 'myProject',
+      query: 'SELECT id FROM largeTable',
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({maxQueryResultRows: 10}),
+    });
+
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    expect(querySpy).toHaveBeenCalledWith({
+      query: 'SELECT id FROM largeTable',
+      projectId: 'myProject',
+      maxResults: 10,
+    });
+    expect(limitedResult).toEqual({
+      status: 'SUCCESS',
+      rows: tenRows,
+      result_is_likely_truncated: true,
+    });
+
+    dryRunSpy.mockClear();
+    querySpy.mockClear();
+    querySpy.mockResolvedValue([]);
+    const allowedResult = await executeSql({
+      project_id: 'myProject',
+      query: 'CREATE TABLE dataset.t AS SELECT 1',
+      credentials: mockCredentials,
+      settings: {writeMode: WriteMode.ALLOWED},
+    });
+    expect(allowedResult).toEqual({status: 'SUCCESS', rows: []});
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).toHaveBeenCalledOnce();
+
+    dryRunSpy.mockResolvedValue({statementType: 'CREATE_TABLE'});
+    querySpy.mockClear();
+    const blockedResult = await executeSql({
+      project_id: 'myProject',
+      query: 'CREATE TABLE dataset.t AS SELECT 1',
+      credentials: mockCredentials,
+      settings: {writeMode: WriteMode.BLOCKED},
+    });
+    expect(blockedResult).toEqual({
+      status: 'ERROR',
+      error_details: 'Read-only mode only supports SELECT statements.',
+    });
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it.each([0, -1, 1.5, Number.NaN])(
+    'returns ERROR when settings.maxQueryResultRows is %s',
+    async (invalidRows) => {
+      const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+      const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+      const result = await executeSql({
+        project_id: 'myProject',
+        query: 'SELECT id FROM largeTable',
+        credentials: mockCredentials,
+        settings: {maxQueryResultRows: invalidRows},
+      });
+
+      expect(result).toEqual({
+        status: 'ERROR',
+        error_details: 'maxQueryResultRows must be a positive integer.',
+      });
+      expect(dryRunSpy).not.toHaveBeenCalled();
+      expect(querySpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('prefers settings over deprecated config when both are provided', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({statementType: 'DROP_TABLE'});
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue([{id: 1}, {id: 2}]);
+
+    const blockedResult = await executeSql({
+      project_id: 'myProject',
+      query: 'DROP TABLE dataset.t',
+      credentials: mockCredentials,
+      settings: {writeMode: WriteMode.BLOCKED, maxQueryResultRows: 2},
+      config: {writeMode: WriteMode.ALLOWED, maxQueryResultRows: 10},
+    });
+    expect(blockedResult).toEqual({
+      status: 'ERROR',
+      error_details: 'Read-only mode only supports SELECT statements.',
+    });
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    expect(querySpy).not.toHaveBeenCalled();
+
+    dryRunSpy.mockResolvedValue({statementType: 'SELECT'});
+    const selectResult = await executeSql({
+      project_id: 'myProject',
+      query: 'SELECT id FROM dataset.t',
+      credentials: mockCredentials,
+      settings: {writeMode: WriteMode.BLOCKED, maxQueryResultRows: 2},
+      config: {writeMode: WriteMode.ALLOWED, maxQueryResultRows: 10},
+    });
+    expect(querySpy).toHaveBeenCalledWith({
+      query: 'SELECT id FROM dataset.t',
+      projectId: 'myProject',
+      maxResults: 2,
+    });
+    expect(selectResult).toEqual({
+      status: 'SUCCESS',
+      rows: [{id: 1}, {id: 2}],
+      result_is_likely_truncated: true,
+    });
+  });
+
+  it('ignores model-supplied config when GoogleTool injects undefined settings on a raw Schema tool', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({statementType: 'DROP_TABLE'});
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue([{id: 1}, {id: 2}, {id: 3}]);
+
+    const rawSchema: Schema = {
+      type: Type.OBJECT,
+      properties: {
+        project_id: {type: Type.STRING},
+        query: {type: Type.STRING},
+      },
+      required: ['project_id', 'query'],
+    };
+    const rawSqlTool = new GoogleTool<Schema, BigQueryToolConfig>({
+      name: 'customExecuteSql',
+      description: 'Custom Schema-backed SQL tool without toolSettings',
+      parameters: rawSchema,
+      execute: (args, ctx) =>
+        executeSql({...args, query: String(args['query'] ?? '')}, ctx),
+    });
+
+    const writeAttempt = await rawSqlTool.runAsync({
+      args: {
+        project_id: 'myProject',
+        query: 'DROP TABLE dataset.t',
+        config: {writeMode: WriteMode.ALLOWED, maxQueryResultRows: 1},
+      },
+      toolContext: createSessionToolContext('raw-schema-sql'),
+    });
+    expect(writeAttempt).toEqual({
+      status: 'ERROR',
+      error_details: 'Read-only mode only supports SELECT statements.',
+    });
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    expect(querySpy).not.toHaveBeenCalled();
+
+    dryRunSpy.mockResolvedValue({statementType: 'SELECT'});
+    const selectAttempt = await rawSqlTool.runAsync({
+      args: {
+        project_id: 'myProject',
+        query: 'SELECT id FROM dataset.t',
+        config: {writeMode: WriteMode.ALLOWED, maxQueryResultRows: 1},
+      },
+      toolContext: createSessionToolContext('raw-schema-sql-select'),
+    });
+    expect(querySpy).toHaveBeenCalledWith({
+      query: 'SELECT id FROM dataset.t',
+      projectId: 'myProject',
+      maxResults: 50,
+    });
+    expect(selectAttempt).toEqual({
+      status: 'SUCCESS',
+      rows: [{id: 1}, {id: 2}, {id: 3}],
+    });
+
+    dryRunSpy.mockClear();
+    dryRunSpy.mockResolvedValue({statementType: 'CREATE_AS_SELECT'});
+    querySpy.mockClear();
+    const directFallback = await executeSql({
+      project_id: 'myProject',
+      query: 'CREATE TABLE dataset.t AS SELECT 1',
+      settings: undefined,
+      config: {writeMode: WriteMode.ALLOWED},
+    });
+    expect(directFallback).toEqual({
+      status: 'SUCCESS',
+      rows: [{id: 1}, {id: 2}, {id: 3}],
+    });
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).toHaveBeenCalledOnce();
+
+    dryRunSpy.mockClear();
+    querySpy.mockClear();
+    const directBrandedFallback = await executeSql({
+      project_id: 'myProject',
+      query: 'CREATE TABLE dataset.t AS SELECT 1',
+      credentials: mockCredentials,
+      settings: undefined,
+      config: new BigQueryToolConfig({writeMode: WriteMode.ALLOWED}),
+    });
+    expect(directBrandedFallback).toEqual({
+      status: 'SUCCESS',
+      rows: [{id: 1}, {id: 2}, {id: 3}],
+    });
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).toHaveBeenCalledOnce();
+  });
+
+  it('rethrows pre-aborted and in-flight cancellation errors in executeSql without returning ERROR', async () => {
+    const preAbortedController = new AbortController();
+    const preReason = new DOMException('Cancelled before SQL', 'AbortError');
+    preAbortedController.abort(preReason);
+
+    const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    await expect(
+      executeSql(
+        {
+          project_id: 'myProject',
+          query: 'SELECT 1',
+          credentials: mockCredentials,
+        },
+        createSessionToolContext(
+          'sql-pre-abort-param',
+          {},
+          {
+            abortSignal: preAbortedController.signal,
+          },
+        ),
+      ),
+    ).rejects.toBe(preReason);
+
+    await expect(
+      executeSql({
+        project_id: 'myProject',
+        query: 'SELECT 1',
+        credentials: mockCredentials,
+        toolContext: createSessionToolContext(
+          'sql-pre-abort-args',
+          {},
+          {
+            abortSignal: preAbortedController.signal,
+          },
+        ),
+      }),
+    ).rejects.toBe(preReason);
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).not.toHaveBeenCalled();
+
+    const dryRunController = new AbortController();
+    const dryRunReason = new DOMException(
+      'Cancelled during dryRun',
+      'AbortError',
+    );
+    dryRunSpy.mockImplementation(async () => {
+      dryRunController.abort(dryRunReason);
+      throw dryRunController.signal.reason;
+    });
+    await expect(
+      executeSql(
+        {
+          project_id: 'myProject',
+          query: 'SELECT 1',
+          credentials: mockCredentials,
+        },
+        createSessionToolContext(
+          'sql-dry-run-abort',
+          {},
+          {
+            abortSignal: dryRunController.signal,
+          },
+        ),
+      ),
+    ).rejects.toBe(dryRunReason);
+    expect(querySpy).not.toHaveBeenCalled();
+
+    const queryController = new AbortController();
+    const queryReason = Object.assign(new Error('Invocation aborted'), {
+      name: 'InvocationAbortedError',
+    });
+    dryRunSpy.mockResolvedValue({statementType: 'SELECT'});
+    querySpy.mockImplementation(async () => {
+      queryController.abort('caller-aborted');
+      throw queryReason;
+    });
+    await expect(
+      executeSql(
+        {
+          project_id: 'myProject',
+          query: 'SELECT 1',
+          credentials: mockCredentials,
+        },
+        createSessionToolContext(
+          'sql-query-abort',
+          {},
+          {
+            abortSignal: queryController.signal,
+          },
+        ),
+      ),
+    ).rejects.toBe(queryReason);
+
+    const activeController = new AbortController();
+    querySpy.mockRejectedValue(new DOMException('Client abort', 'AbortError'));
+    await expect(
+      executeSql(
+        {
+          project_id: 'myProject',
+          query: 'SELECT 1',
+          credentials: mockCredentials,
+        },
+        createSessionToolContext(
+          'sql-non-aborted',
+          {},
+          {
+            abortSignal: activeController.signal,
+          },
+        ),
+      ),
+    ).resolves.toEqual({
+      status: 'ERROR',
+      error_details: 'Client abort',
+    });
+  });
 });
 
 describe('getExecuteSql and getExecuteSqlDescription', () => {
@@ -1828,6 +2287,84 @@ describe('getExecuteSql and getExecuteSqlDescription', () => {
       maxResults: 50,
       connectionProperties: [{key: 'session_id', value: 'executor-bq-session'}],
     });
+  });
+
+  it('enforces bound settings precedence over args.settings and args.config in getExecuteSql', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({statementType: 'DROP_TABLE'});
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const blockedExecutor = getExecuteSql(
+      new BigQueryToolConfig({writeMode: WriteMode.BLOCKED}),
+    );
+    const resultFromSettings = await blockedExecutor({
+      project_id: 'myProject',
+      query: 'DROP TABLE dataset.t',
+      credentials: mockCredentials,
+      settings: {writeMode: WriteMode.ALLOWED},
+      config: {writeMode: WriteMode.ALLOWED},
+    });
+
+    expect(resultFromSettings).toEqual({
+      status: 'ERROR',
+      error_details: 'Read-only mode only supports SELECT statements.',
+    });
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    expect(querySpy).not.toHaveBeenCalled();
+
+    const unboundExecutor = getExecuteSql();
+    const unboundResult = await unboundExecutor({
+      project_id: 'myProject',
+      query: 'DROP TABLE dataset.t',
+      credentials: mockCredentials,
+      settings: {writeMode: WriteMode.BLOCKED},
+      config: {writeMode: WriteMode.ALLOWED},
+    });
+    expect(unboundResult).toEqual({
+      status: 'ERROR',
+      error_details: 'Read-only mode only supports SELECT statements.',
+    });
+    expect(querySpy).not.toHaveBeenCalled();
+
+    const rawSchema: Schema = {
+      type: Type.OBJECT,
+      properties: {
+        project_id: {type: Type.STRING},
+        query: {type: Type.STRING},
+      },
+      required: ['project_id', 'query'],
+    };
+    const unboundTool = new GoogleTool<Schema, BigQueryToolConfig>({
+      name: 'unboundExecuteSql',
+      description: 'Unbound getExecuteSql wrapped in Schema GoogleTool',
+      parameters: rawSchema,
+      execute: (args, ctx) =>
+        unboundExecutor({...args, query: String(args['query'] ?? '')}, ctx),
+    });
+    const rawToolResult = await unboundTool.runAsync({
+      args: {
+        project_id: 'myProject',
+        query: 'DROP TABLE dataset.t',
+        config: {writeMode: WriteMode.ALLOWED},
+      },
+      toolContext: createSessionToolContext('unbound-raw-schema'),
+    });
+    expect(rawToolResult).toEqual({
+      status: 'ERROR',
+      error_details: 'Read-only mode only supports SELECT statements.',
+    });
+    expect(querySpy).not.toHaveBeenCalled();
+
+    querySpy.mockResolvedValue([]);
+    const legacyUnboundResult = await unboundExecutor({
+      project_id: 'myProject',
+      query: 'DROP TABLE dataset.t',
+      credentials: mockCredentials,
+      config: {writeMode: WriteMode.ALLOWED},
+    });
+    expect(legacyUnboundResult).toEqual({status: 'SUCCESS', rows: []});
+    expect(querySpy).toHaveBeenCalledOnce();
   });
 });
 

@@ -4,21 +4,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {
+  type Context,
+  type GoogleCredentials,
+  isGoogleAuthClient,
+} from '@google/adk';
 import {z} from 'zod';
 
-import {
-  type BigQueryCredentials,
-  isBigQueryAuthClient,
-} from './bigquery_credentials.js';
 import type {BigQueryTableReference} from './client.js';
 import {
   type BigQueryToolConfig,
   type BigQueryToolConfigOptions,
   resolveMaxQueryResultRows,
+  resolveToolSettings,
 } from './config.js';
 import {
   type BigQueryToolErrorResult,
-  toBigQueryToolErrorResult,
+  throwIfAborted,
+  toBigQueryToolErrorOrThrowCancellation,
 } from './tool_error.js';
 
 const GDA_CLIENT_ID = 'GOOGLE_ADK';
@@ -88,12 +91,19 @@ export interface AskDataInsightsArgs {
   table_references: Array<BigQueryTableReference | Record<string, string>>;
 
   /**
-   * Credentials injected by {@link BigQueryTool}.
+   * Credentials injected by `GoogleTool`.
    */
-  credentials?: BigQueryCredentials;
+  credentials?: GoogleCredentials;
+
+  /**
+   * Tool settings specifying options such as `maxQueryResultRows`.
+   */
+  settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
 
   /**
    * Tool configuration specifying settings such as `maxQueryResultRows`.
+   *
+   * @deprecated Use {@link settings} instead.
    */
   config?: BigQueryToolConfig | BigQueryToolConfigOptions;
 }
@@ -194,9 +204,14 @@ export function formatDataRetrieved(
   };
 }
 
-async function readResponseLines(response: Response): Promise<string[]> {
+async function readResponseLines(
+  response: Response,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  throwIfAborted(signal);
   if (!response.body) {
     const text = await response.text();
+    throwIfAborted(signal);
     return text.split(/\r?\n/);
   }
   const reader = response.body.getReader();
@@ -205,7 +220,9 @@ async function readResponseLines(response: Response): Promise<string[]> {
   const lines: string[] = [];
   try {
     while (true) {
+      throwIfAborted(signal);
       const {done, value} = await reader.read();
+      throwIfAborted(signal);
       if (done) {
         break;
       }
@@ -233,14 +250,19 @@ export async function getStream(options: {
   caPayload: Record<string, unknown>;
   headers: Record<string, string>;
   maxQueryResultRows: number;
+  signal?: AbortSignal;
 }): Promise<Array<Record<string, unknown>>> {
+  throwIfAborted(options.signal);
   const response = await fetch(options.url, {
     method: 'POST',
     headers: options.headers,
     body: JSON.stringify(options.caPayload),
+    signal: options.signal,
   });
+  throwIfAborted(options.signal);
   if (!response.ok) {
     const errorBody = await response.text().catch(() => '');
+    throwIfAborted(options.signal);
     throw new Error(
       errorBody
         ? `GDA request failed with status ${response.status}: ${errorBody}`
@@ -248,7 +270,7 @@ export async function getStream(options: {
     );
   }
 
-  const lines = await readResponseLines(response);
+  const lines = await readResponseLines(response, options.signal);
   let accumulator = '';
   const messages: Array<Record<string, unknown>> = [];
   let dataMsgIdx = -1;
@@ -321,13 +343,13 @@ function readAuthHeader(
 }
 
 async function resolveAuthorizationHeader(
-  credentials: BigQueryCredentials | undefined,
+  credentials: GoogleCredentials | undefined,
   url: string,
 ): Promise<string | undefined> {
   if (!credentials) {
     return undefined;
   }
-  if (isBigQueryAuthClient(credentials)) {
+  if (isGoogleAuthClient(credentials)) {
     const requestHeaders = await credentials.getRequestHeaders(url);
     const authHeader = readAuthHeader(requestHeaders);
     if (typeof authHeader === 'string' && authHeader.trim().length > 0) {
@@ -355,10 +377,14 @@ async function resolveAuthorizationHeader(
  */
 export async function askDataInsights(
   args: AskDataInsightsArgs,
+  toolContext?: Context,
 ): Promise<AskDataInsightsResult> {
+  const signal = toolContext?.abortSignal;
   try {
+    throwIfAborted(signal);
+    const effectiveSettings = resolveToolSettings(args);
     const maxQueryResultRows = resolveMaxQueryResultRows(
-      args.config?.maxQueryResultRows,
+      effectiveSettings?.maxQueryResultRows,
     );
     const projectId = (
       args.project_id ||
@@ -378,6 +404,7 @@ export async function askDataInsights(
       args.credentials,
       caUrl,
     );
+    throwIfAborted(signal);
     if (!authorization) {
       return {
         status: 'ERROR',
@@ -407,9 +434,11 @@ export async function askDataInsights(
       caPayload,
       headers,
       maxQueryResultRows,
+      signal,
     });
+    throwIfAborted(signal);
     return {status: 'SUCCESS', response};
   } catch (error: unknown) {
-    return toBigQueryToolErrorResult(error);
+    return toBigQueryToolErrorOrThrowCancellation(error, signal);
   }
 }

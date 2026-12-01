@@ -100,3 +100,26 @@ export class BigQueryToolConfig {
     );
   }
 }
+
+/**
+ * Resolves effective tool settings from `args.settings`, falling back to
+ * deprecated `args.config`.
+ *
+ * When both `settings` and `credentials` are own properties on `args` (as on
+ * `GoogleTool` invocations where `toolSettings` was omitted), plain-object
+ * `config` values are ignored to prevent model-supplied overrides; a branded
+ * {@link BigQueryToolConfig} instance is still honored for direct callers.
+ */
+export function resolveToolSettings(args: {
+  settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
+  config?: BigQueryToolConfig | BigQueryToolConfigOptions;
+  credentials?: unknown;
+}): BigQueryToolConfig | BigQueryToolConfigOptions | undefined {
+  if (args.settings !== undefined) {
+    return args.settings;
+  }
+  if (Object.hasOwn(args, 'settings') && Object.hasOwn(args, 'credentials')) {
+    return isBigQueryToolConfig(args.config) ? args.config : undefined;
+  }
+  return args.config;
+}
