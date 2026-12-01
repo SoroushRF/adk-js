@@ -7,12 +7,19 @@
 import {
   appendInstructions,
   BaseTool,
+  Context,
   FunctionTool,
+  GOOGLE_SEARCH,
+  InMemorySessionService,
+  InvocationContext,
+  LlmAgent,
   LlmRequest,
+  PluginManager,
 } from '@google/adk';
-import {Type} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {Tool, Type} from '@google/genai';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {appendTools, setOutputSchema} from '../../src/models/llm_request.js';
+import {logger} from '../../src/utils/logger.js';
 
 function newRequest(): LlmRequest {
   return {contents: [], liveConnectConfig: {}, toolsDict: {}};
@@ -154,6 +161,231 @@ describe('appendTools', () => {
     appendTools(request, [new DeclarationlessTool()]);
     expect(request.config).toBeUndefined();
     expect(request.toolsDict).toEqual({});
+  });
+
+  describe('tool consolidation and duplicate handling', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    function createNamedFunctionTool(name: string, description: string) {
+      return new FunctionTool({
+        name,
+        description,
+        parameters: {
+          type: Type.OBJECT,
+          properties: {query: {type: Type.STRING}},
+        },
+        execute: async () => ({ok: true}),
+      });
+    }
+
+    async function createToolContext(): Promise<Context> {
+      const sessionService = new InMemorySessionService();
+      const session = await sessionService.createSession({
+        appName: 'test-app',
+        userId: 'user-1',
+      });
+      const agent = new LlmAgent({name: 'testAgent'});
+      const invocationContext = new InvocationContext({
+        invocationId: 'inv-1',
+        agent,
+        session,
+        sessionService,
+        pluginManager: new PluginManager(),
+      });
+      return new Context({invocationContext});
+    }
+
+    it('appends declarations into an existing functionDeclarations tool entry', () => {
+      const request = newRequest();
+      const existingDeclaration = {
+        name: 'existingTool',
+        description: 'Already configured.',
+      };
+      request.config = {
+        tools: [{functionDeclarations: [existingDeclaration]}],
+      };
+
+      appendTools(request, [weatherTool]);
+
+      expect(request.config.tools).toHaveLength(1);
+      const firstEntry = request.config.tools?.[0] as Tool | undefined;
+      expect(firstEntry?.functionDeclarations).toEqual([
+        existingDeclaration,
+        weatherTool._getDeclaration(),
+      ]);
+      expect(request.toolsDict['get_weather']).toBe(weatherTool);
+    });
+
+    it('appends declarations into an existing functionDeclarations entry after googleSearch', () => {
+      const request = newRequest();
+      const existingDeclaration = {
+        name: 'existingTool',
+        description: 'Already configured.',
+      };
+      request.config = {
+        tools: [
+          {googleSearch: {}},
+          {functionDeclarations: [existingDeclaration]},
+        ],
+      };
+
+      appendTools(request, [weatherTool]);
+
+      expect(request.config.tools).toHaveLength(2);
+      const secondEntry = request.config.tools?.[1] as Tool | undefined;
+      expect(secondEntry?.functionDeclarations).toEqual([
+        existingDeclaration,
+        weatherTool._getDeclaration(),
+      ]);
+    });
+
+    it('adds a new functionDeclarations entry after googleSearch when none exists', () => {
+      const request = newRequest();
+      request.config = {tools: [{googleSearch: {}}]};
+
+      appendTools(request, [weatherTool]);
+
+      expect(request.config.tools).toEqual([
+        {googleSearch: {}},
+        {functionDeclarations: [weatherTool._getDeclaration()]},
+      ]);
+    });
+
+    it('skips undefined functionDeclarations entries while reusing empty functionDeclarations arrays', () => {
+      const requestWithUndefined = newRequest();
+      requestWithUndefined.config = {
+        tools: [{functionDeclarations: undefined}],
+      };
+
+      appendTools(requestWithUndefined, [weatherTool]);
+
+      expect(requestWithUndefined.config.tools).toEqual([
+        {functionDeclarations: undefined},
+        {functionDeclarations: [weatherTool._getDeclaration()]},
+      ]);
+
+      const requestWithEmptyArray = newRequest();
+      requestWithEmptyArray.config = {tools: [{functionDeclarations: []}]};
+
+      appendTools(requestWithEmptyArray, [weatherTool]);
+
+      expect(requestWithEmptyArray.config.tools).toEqual([
+        {functionDeclarations: [weatherTool._getDeclaration()]},
+      ]);
+    });
+
+    it('consolidates declarations from multiple tools into a single tool entry', () => {
+      const request = newRequest();
+      const firstTool = createNamedFunctionTool('firstTool', 'First tool');
+      const secondTool = createNamedFunctionTool('secondTool', 'Second tool');
+      const thirdTool = createNamedFunctionTool('thirdTool', 'Third tool');
+
+      appendTools(request, [firstTool, secondTool, thirdTool]);
+
+      expect(request.config?.tools).toHaveLength(1);
+      const entry = request.config?.tools?.[0] as Tool | undefined;
+      expect(entry?.functionDeclarations).toEqual([
+        firstTool._getDeclaration(),
+        secondTool._getDeclaration(),
+        thirdTool._getDeclaration(),
+      ]);
+      expect(Object.keys(request.toolsDict)).toEqual([
+        'firstTool',
+        'secondTool',
+        'thirdTool',
+      ]);
+    });
+
+    it('consolidates declarations across multiple sequential appendTools calls', () => {
+      const request = newRequest();
+      const firstTool = createNamedFunctionTool('firstTool', 'First tool');
+      const secondTool = createNamedFunctionTool('secondTool', 'Second tool');
+      const thirdTool = createNamedFunctionTool('thirdTool', 'Third tool');
+
+      appendTools(request, [firstTool]);
+      appendTools(request, [secondTool, thirdTool]);
+
+      expect(request.config?.tools).toHaveLength(1);
+      const entry = request.config?.tools?.[0] as Tool | undefined;
+      expect(entry?.functionDeclarations).toEqual([
+        firstTool._getDeclaration(),
+        secondTool._getDeclaration(),
+        thirdTool._getDeclaration(),
+      ]);
+      expect(request.toolsDict['firstTool']).toBe(firstTool);
+      expect(request.toolsDict['secondTool']).toBe(secondTool);
+      expect(request.toolsDict['thirdTool']).toBe(thirdTool);
+    });
+
+    it('logs a warning and updates toolsDict when shadowing an existing callable tool', () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const request = newRequest();
+      const original = createNamedFunctionTool('lookupItem', 'Original');
+      const replacement = createNamedFunctionTool('lookupItem', 'Replacement');
+
+      appendTools(request, [original]);
+      appendTools(request, [replacement]);
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Duplicate tool name 'lookupItem'"),
+      );
+      expect(request.toolsDict['lookupItem']).toBe(replacement);
+      const entry = request.config?.tools?.[0] as Tool | undefined;
+      expect(entry?.functionDeclarations).toHaveLength(2);
+    });
+
+    it('displaces an in-model tool without logging a warning', async () => {
+      const request: LlmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [],
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+      const toolContext = await createToolContext();
+      await GOOGLE_SEARCH.processLlmRequest({toolContext, llmRequest: request});
+
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const localSearch = createNamedFunctionTool(
+        'google_search',
+        'Local search override',
+      );
+      appendTools(request, [localSearch]);
+
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(request.toolsDict['google_search']).toBe(localSearch);
+    });
+
+    it('matches the structure produced by sequential BaseTool.processLlmRequest calls', async () => {
+      const toolContext = await createToolContext();
+      const firstTool = createNamedFunctionTool('alphaTool', 'Alpha tool');
+      const secondTool = createNamedFunctionTool('betaTool', 'Beta tool');
+      const thirdTool = createNamedFunctionTool('gammaTool', 'Gamma tool');
+
+      const requestFromAppend = newRequest();
+      appendTools(requestFromAppend, [firstTool, secondTool, thirdTool]);
+
+      const requestFromProcess = newRequest();
+      await firstTool.processLlmRequest({
+        toolContext,
+        llmRequest: requestFromProcess,
+      });
+      await secondTool.processLlmRequest({
+        toolContext,
+        llmRequest: requestFromProcess,
+      });
+      await thirdTool.processLlmRequest({
+        toolContext,
+        llmRequest: requestFromProcess,
+      });
+
+      expect(requestFromAppend.config).toEqual(requestFromProcess.config);
+      expect(Object.keys(requestFromAppend.toolsDict)).toEqual(
+        Object.keys(requestFromProcess.toolsDict),
+      );
+    });
   });
 });
 

@@ -6,7 +6,13 @@
 
 import type {Anthropic} from '@anthropic-ai/sdk';
 import {logger} from '@google/adk';
-import {FinishReason, Language, type Part, Type} from '@google/genai';
+import {
+  FinishReason,
+  Language,
+  type Part,
+  type Schema,
+  Type,
+} from '@google/genai';
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -1904,6 +1910,311 @@ describe('Claude conversion helpers', () => {
           description: 'Unnamed tool',
         }),
       ).toThrow('FunctionDeclaration must have a name.');
+    });
+
+    it('omits required when parameters has only optional properties', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'getWeather',
+        description: 'Gets weather information for a location.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            location: {
+              type: Type.STRING,
+              description: 'City and state.',
+            },
+          },
+        },
+      });
+
+      expect(tool).toEqual({
+        name: 'getWeather',
+        description: 'Gets weather information for a location.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            location: {
+              type: 'string',
+              description: 'City and state.',
+            },
+          },
+        },
+      });
+      expect('required' in tool.input_schema).toBe(false);
+    });
+
+    it('omits empty top-level required arrays from parameters', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'getWeather',
+        description: 'Gets weather information for a location.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            location: {type: Type.STRING},
+          },
+          required: [],
+        },
+      });
+
+      expect(tool).toEqual({
+        name: 'getWeather',
+        description: 'Gets weather information for a location.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            location: {type: 'string'},
+          },
+        },
+      });
+      expect('required' in tool.input_schema).toBe(false);
+    });
+
+    it('preserves mixed required and optional parameters on parameters', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'submitOrder',
+        description: 'Submits a product order.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            productId: {type: Type.STRING, description: 'The product ID'},
+            quantity: {type: Type.INTEGER, description: 'The order quantity'},
+            notes: {type: Type.STRING, description: 'Optional order notes'},
+          },
+          required: ['productId', 'quantity'],
+        },
+      });
+
+      expect(tool).toEqual({
+        name: 'submitOrder',
+        description: 'Submits a product order.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            productId: {type: 'string', description: 'The product ID'},
+            quantity: {type: 'integer', description: 'The order quantity'},
+            notes: {type: 'string', description: 'Optional order notes'},
+          },
+          required: ['productId', 'quantity'],
+        },
+      });
+    });
+
+    it('preserves required arrays inside nested array items', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'createPlaylist',
+        description: 'Creates a playlist from a list of songs.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            playlistName: {
+              type: Type.STRING,
+              description: 'The name for the new playlist',
+            },
+            songs: {
+              type: Type.ARRAY,
+              description: 'Songs to add to the playlist',
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: {type: Type.STRING},
+                  artist: {type: Type.STRING},
+                },
+                required: ['title', 'artist'],
+              },
+            },
+          },
+          required: ['playlistName', 'songs'],
+        },
+      });
+
+      expect(tool).toEqual({
+        name: 'createPlaylist',
+        description: 'Creates a playlist from a list of songs.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            playlistName: {
+              type: 'string',
+              description: 'The name for the new playlist',
+            },
+            songs: {
+              type: 'array',
+              description: 'Songs to add to the playlist',
+              items: {
+                type: 'object',
+                properties: {
+                  title: {type: 'string'},
+                  artist: {type: 'string'},
+                },
+                required: ['title', 'artist'],
+              },
+            },
+          },
+          required: ['playlistName', 'songs'],
+        },
+      });
+    });
+
+    it('recursively lowercases type values in parametersJsonSchema across JSON Schema keywords without mutating input or literals', () => {
+      const rawJsonSchema = {
+        type: 'OBJECT',
+        $defs: {
+          tag: {type: 'STRING'},
+        },
+        definitions: {
+          score: {type: ['NUMBER', 'NULL']},
+        },
+        properties: {
+          type: {
+            type: 'STRING',
+            enum: ['PRIMARY', 'SECONDARY'],
+            const: 'PRIMARY',
+            default: {type: 'PRESERVE_DEFAULT'},
+          },
+          tupleField: {
+            type: 'ARRAY',
+            prefixItems: [{type: 'STRING'}, {type: 'INTEGER'}],
+            additionalItems: {type: 'BOOLEAN'},
+            contains: {type: 'NUMBER'},
+            unevaluatedItems: {type: 'STRING'},
+          },
+          composed: {
+            allOf: [{type: 'OBJECT'}],
+            anyOf: [{type: 'STRING'}, {type: 'NULL'}],
+            oneOf: [{type: 'INTEGER'}],
+            not: {type: 'BOOLEAN'},
+          },
+          conditional: {
+            if: {properties: {kind: {type: 'STRING'}}},
+            then: {properties: {value: {type: 'NUMBER'}}},
+            else: {properties: {value: {type: 'STRING'}}},
+          },
+          mapped: {
+            type: 'OBJECT',
+            patternProperties: {'^x-': {type: 'STRING'}},
+            propertyNames: {type: 'STRING'},
+            additionalProperties: {type: 'INTEGER'},
+            unevaluatedProperties: {type: 'BOOLEAN'},
+            dependencies: {
+              extra: {properties: {detail: {type: 'STRING'}}},
+              legacy: ['other'],
+            },
+            dependentSchemas: {
+              mode: {properties: {flag: {type: 'BOOLEAN'}}},
+            },
+          },
+        },
+      };
+      const snapshot = structuredClone(rawJsonSchema);
+
+      const tool = functionDeclarationToToolParam({
+        name: 'complexJsonSchemaTool',
+        parametersJsonSchema: rawJsonSchema,
+      });
+
+      expect(rawJsonSchema).toEqual(snapshot);
+      expect(tool.input_schema).toEqual({
+        type: 'object',
+        $defs: {
+          tag: {type: 'string'},
+        },
+        definitions: {
+          score: {type: ['number', 'null']},
+        },
+        properties: {
+          type: {
+            type: 'string',
+            enum: ['PRIMARY', 'SECONDARY'],
+            const: 'PRIMARY',
+            default: {type: 'PRESERVE_DEFAULT'},
+          },
+          tupleField: {
+            type: 'array',
+            prefixItems: [{type: 'string'}, {type: 'integer'}],
+            additionalItems: {type: 'boolean'},
+            contains: {type: 'number'},
+            unevaluatedItems: {type: 'string'},
+          },
+          composed: {
+            allOf: [{type: 'object'}],
+            anyOf: [{type: 'string'}, {type: 'null'}],
+            oneOf: [{type: 'integer'}],
+            not: {type: 'boolean'},
+          },
+          conditional: {
+            if: {properties: {kind: {type: 'string'}}},
+            then: {properties: {value: {type: 'number'}}},
+            else: {properties: {value: {type: 'string'}}},
+          },
+          mapped: {
+            type: 'object',
+            patternProperties: {'^x-': {type: 'string'}},
+            propertyNames: {type: 'string'},
+            additionalProperties: {type: 'integer'},
+            unevaluatedProperties: {type: 'boolean'},
+            dependencies: {
+              extra: {properties: {detail: {type: 'string'}}},
+              legacy: ['other'],
+            },
+            dependentSchemas: {
+              mode: {properties: {flag: {type: 'boolean'}}},
+            },
+          },
+        },
+      });
+    });
+
+    it('lowercases nested additionalProperties on parameters without mutating caller input', () => {
+      const parameters: Schema & {additionalProperties: {type: Type}} = {
+        type: Type.OBJECT,
+        properties: {
+          label: {type: Type.STRING},
+        },
+        additionalProperties: {type: Type.STRING},
+      };
+      const snapshot = structuredClone(parameters);
+
+      const tool = functionDeclarationToToolParam({
+        name: 'updateMetadata',
+        parameters,
+      });
+
+      expect(parameters).toEqual(snapshot);
+      expect(tool.input_schema).toEqual({
+        type: 'object',
+        properties: {
+          label: {type: 'string'},
+        },
+        additionalProperties: {type: 'string'},
+      });
+    });
+
+    it('handles cyclic parametersJsonSchema graphs without infinite recursion', () => {
+      const cyclicProperties: Record<string, unknown> = {};
+      const cyclicSchema: Record<string, unknown> = {
+        type: 'OBJECT',
+        properties: cyclicProperties,
+      };
+      cyclicProperties['child'] = cyclicSchema;
+
+      const tool = functionDeclarationToToolParam({
+        name: 'traverseTree',
+        parametersJsonSchema: cyclicSchema,
+      });
+
+      expect(cyclicSchema['type']).toBe('OBJECT');
+      expect(tool.input_schema['type']).toBe('object');
+      const properties = tool.input_schema['properties'];
+      const childNode =
+        typeof properties === 'object' && properties !== null
+          ? Reflect.get(properties, 'child')
+          : undefined;
+      expect(childNode).toEqual(
+        expect.objectContaining({
+          type: 'object',
+          properties,
+        }),
+      );
     });
   });
 

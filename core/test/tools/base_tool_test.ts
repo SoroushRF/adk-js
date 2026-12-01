@@ -6,6 +6,7 @@
 
 import {
   BaseTool,
+  BuiltInTool,
   Context,
   InMemorySessionService,
   InvocationContext,
@@ -14,7 +15,8 @@ import {
   SequentialAgent,
 } from '@google/adk';
 import {FunctionDeclaration, Tool, Type} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
+import {logger} from '../../src/utils/logger.js';
 
 class TestingTool extends BaseTool {
   private readonly declaration?: FunctionDeclaration;
@@ -151,6 +153,139 @@ describe('BaseTool.processLlmRequest', () => {
 
     const secondTool = llmRequest.config?.tools?.[1] as Tool | undefined;
     expect(secondTool?.functionDeclarations?.[1]).toEqual(declaration);
+  });
+
+  describe('consolidation and declaration invocation', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    class NamedTestingTool extends BaseTool {
+      private readonly declaration?: FunctionDeclaration;
+
+      constructor(name: string, declaration?: FunctionDeclaration) {
+        super({name, description: `Description for ${name}`});
+        this.declaration = declaration;
+      }
+
+      override _getDeclaration(): FunctionDeclaration | undefined {
+        return this.declaration;
+      }
+
+      override async runAsync(): Promise<unknown> {
+        return undefined;
+      }
+    }
+
+    class StubBuiltInTool extends BuiltInTool {
+      constructor(name: string) {
+        super({name, description: `Built-in ${name}`});
+      }
+
+      protected override async applyBuiltInConfig(): Promise<void> {}
+    }
+
+    it('consolidates declarations from sequential calls into a single tool entry', async () => {
+      const toolContext = await createToolContext();
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+      const firstTool = new NamedTestingTool('firstTool', {
+        name: 'firstTool',
+        description: 'First tool',
+      });
+      const secondTool = new NamedTestingTool('secondTool', {
+        name: 'secondTool',
+        description: 'Second tool',
+      });
+      const thirdTool = new NamedTestingTool('thirdTool', {
+        name: 'thirdTool',
+        description: 'Third tool',
+      });
+
+      await firstTool.processLlmRequest({toolContext, llmRequest});
+      await secondTool.processLlmRequest({toolContext, llmRequest});
+      await thirdTool.processLlmRequest({toolContext, llmRequest});
+
+      expect(llmRequest.config?.tools).toHaveLength(1);
+      const container = llmRequest.config?.tools?.[0] as Tool | undefined;
+      expect(container?.functionDeclarations).toEqual([
+        {name: 'firstTool', description: 'First tool'},
+        {name: 'secondTool', description: 'Second tool'},
+        {name: 'thirdTool', description: 'Third tool'},
+      ]);
+      expect(llmRequest.toolsDict['firstTool']).toBe(firstTool);
+      expect(llmRequest.toolsDict['secondTool']).toBe(secondTool);
+      expect(llmRequest.toolsDict['thirdTool']).toBe(thirdTool);
+    });
+
+    it('calls _getDeclaration once during normal registration', async () => {
+      const toolContext = await createToolContext();
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+      const tool = new NamedTestingTool('lookupTool', {
+        name: 'lookupTool',
+        description: 'Looks up data',
+      });
+      const declarationSpy = vi.spyOn(tool, '_getDeclaration');
+
+      await tool.processLlmRequest({toolContext, llmRequest});
+
+      expect(declarationSpy).toHaveBeenCalledTimes(1);
+      expect(llmRequest.toolsDict['lookupTool']).toBe(tool);
+    });
+
+    it('calls _getDeclaration once and logs no warning when displacing a BuiltInTool', async () => {
+      const toolContext = await createToolContext();
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+      const builtIn = new StubBuiltInTool('webSearch');
+      await builtIn.processLlmRequest({toolContext, llmRequest});
+
+      const localTool = new NamedTestingTool('webSearch', {
+        name: 'webSearch',
+        description: 'Local web search',
+      });
+      const declarationSpy = vi.spyOn(localTool, '_getDeclaration');
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+      await localTool.processLlmRequest({toolContext, llmRequest});
+
+      expect(declarationSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(llmRequest.toolsDict['webSearch']).toBe(localTool);
+    });
+
+    it('calls _getDeclaration once and skips throwing for a declarationless duplicate', async () => {
+      const toolContext = await createToolContext();
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+      const existing = new NamedTestingTool('sharedTool', {
+        name: 'sharedTool',
+        description: 'Existing tool',
+      });
+      await existing.processLlmRequest({toolContext, llmRequest});
+
+      const declarationless = new NamedTestingTool('sharedTool');
+      const declarationSpy = vi.spyOn(declarationless, '_getDeclaration');
+
+      await expect(
+        declarationless.processLlmRequest({toolContext, llmRequest}),
+      ).resolves.toBeUndefined();
+      expect(declarationSpy).toHaveBeenCalledTimes(1);
+      expect(llmRequest.toolsDict['sharedTool']).toBe(existing);
+    });
   });
 });
 

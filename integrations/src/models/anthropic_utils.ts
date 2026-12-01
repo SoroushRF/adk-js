@@ -667,6 +667,93 @@ export function messageToGenerateContentResponse(
   };
 }
 
+const SCHEMA_MAP_KEYWORDS = [
+  '$defs',
+  'definitions',
+  'dependencies',
+  'dependentSchemas',
+  'patternProperties',
+  'properties',
+] as const;
+
+const SCHEMA_SINGLE_KEYWORDS = [
+  'additionalItems',
+  'additionalProperties',
+  'contains',
+  'else',
+  'if',
+  'items',
+  'not',
+  'propertyNames',
+  'then',
+  'unevaluatedItems',
+  'unevaluatedProperties',
+] as const;
+
+const SCHEMA_LIST_KEYWORDS = [
+  'allOf',
+  'anyOf',
+  'oneOf',
+  'prefixItems',
+] as const;
+
+function lowercaseSchemaTypes(
+  value: unknown,
+  visited: WeakSet<object> = new WeakSet<object>(),
+): void {
+  if (Array.isArray(value)) {
+    if (visited.has(value)) {
+      return;
+    }
+    visited.add(value);
+    for (const item of value) {
+      lowercaseSchemaTypes(item, visited);
+    }
+    return;
+  }
+
+  if (!isPlainRecord(value) || visited.has(value)) {
+    return;
+  }
+  visited.add(value);
+
+  const schemaType = Object.hasOwn(value, 'type') ? value['type'] : undefined;
+  if (typeof schemaType === 'string') {
+    value['type'] = schemaType.toLowerCase();
+  } else if (Array.isArray(schemaType)) {
+    value['type'] = schemaType.map((item) =>
+      typeof item === 'string' ? item.toLowerCase() : item,
+    );
+  }
+
+  for (const mapKey of SCHEMA_MAP_KEYWORDS) {
+    const childMap = Object.hasOwn(value, mapKey) ? value[mapKey] : undefined;
+    if (isPlainRecord(childMap)) {
+      for (const childValue of Object.values(childMap)) {
+        lowercaseSchemaTypes(childValue, visited);
+      }
+    }
+  }
+
+  for (const singleKey of SCHEMA_SINGLE_KEYWORDS) {
+    const childValue = Object.hasOwn(value, singleKey)
+      ? value[singleKey]
+      : undefined;
+    if (isPlainRecord(childValue) || Array.isArray(childValue)) {
+      lowercaseSchemaTypes(childValue, visited);
+    }
+  }
+
+  for (const listKey of SCHEMA_LIST_KEYWORDS) {
+    const childList = Object.hasOwn(value, listKey)
+      ? value[listKey]
+      : undefined;
+    if (Array.isArray(childList)) {
+      lowercaseSchemaTypes(childList, visited);
+    }
+  }
+}
+
 /**
  * Converts a `FunctionDeclaration` into an Anthropic `Tool` definition.
  */
@@ -680,12 +767,22 @@ export function functionDeclarationToToolParam(
   let inputSchema: Anthropic.Tool.InputSchema;
   if (isPlainRecord(functionDeclaration.parametersJsonSchema)) {
     const rawSchema = structuredClone(functionDeclaration.parametersJsonSchema);
+    lowercaseSchemaTypes(rawSchema);
     inputSchema = {
       ...rawSchema,
       type: 'object',
     };
   } else if (functionDeclaration.parameters) {
-    const converted = genaiSchemaToJsonSchema(functionDeclaration.parameters);
+    const converted = genaiSchemaToJsonSchema(
+      structuredClone(functionDeclaration.parameters),
+    );
+    lowercaseSchemaTypes(converted);
+    if (
+      Array.isArray(converted['required']) &&
+      converted['required'].length === 0
+    ) {
+      delete converted['required'];
+    }
     inputSchema = {
       properties: {},
       ...converted,
