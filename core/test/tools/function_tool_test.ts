@@ -6,7 +6,7 @@
 
 import {Context, FunctionTool, isFunctionTool} from '@google/adk';
 import {Schema, Type} from '@google/genai';
-import {beforeEach, describe, expect, it} from 'vitest';
+import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
 
@@ -14,6 +14,7 @@ import {
   buildFunctionDeclarationForLangchain,
   buildFunctionDeclarationForParamsForCrewai,
   buildFunctionDeclarationUtil,
+  createSession,
   functionsExportedForTestingOnly,
   GoogleLLMVariant,
   InvocationContext,
@@ -888,6 +889,146 @@ describe('FunctionTool', () => {
         invocationContext: {} as unknown as Context['invocationContext'],
       });
       await expect(invalidGenerator.next()).rejects.toThrow();
+    });
+
+    it('awaits inner generator cleanup in _callLive on early return, consumer throw, and next() rejection', async () => {
+      const liveInvocationContext = new InvocationContext({
+        invocationId: 'inv-live-cleanup',
+        agent: new LlmAgent({name: 'liveAgent', model: 'gemini-flash-latest'}),
+        session: createSession({
+          id: 'session-live-cleanup',
+          appName: 'testApp',
+          userId: 'testUser',
+        }),
+        pluginManager: new PluginManager(),
+      });
+      const liveToolContext = new Context({
+        invocationContext: liveInvocationContext,
+      });
+
+      let earlyCleanupCompleted = false;
+      const earlyExitTool = new FunctionTool({
+        name: 'earlyExitLiveTool',
+        description: 'Cleans up async generator on early return.',
+        execute: async function* () {
+          try {
+            yield 'first';
+            yield 'second';
+          } finally {
+            await Promise.resolve();
+            earlyCleanupCompleted = true;
+          }
+        },
+      });
+
+      const liveGen = earlyExitTool._callLive({
+        args: {},
+        toolContext: liveToolContext,
+        invocationContext: liveInvocationContext,
+      });
+      expect((await liveGen.next()).value).toBe('first');
+      await liveGen.return();
+      expect(earlyCleanupCompleted).toBe(true);
+
+      let throwCleanupCompleted = false;
+      const bodyThrowTool = new FunctionTool({
+        name: 'bodyThrowLiveTool',
+        description: 'Cleans up async generator when consumer throws.',
+        execute: async function* () {
+          try {
+            yield 'chunk';
+          } finally {
+            await Promise.resolve();
+            throwCleanupCompleted = true;
+          }
+        },
+      });
+      await expect(
+        (async () => {
+          for await (const _item of bodyThrowTool._callLive({
+            args: {},
+            toolContext: liveToolContext,
+            invocationContext: liveInvocationContext,
+          })) {
+            throw new Error('consumer failed');
+          }
+        })(),
+      ).rejects.toThrow('consumer failed');
+      expect(throwCleanupCompleted).toBe(true);
+
+      const returnSpy = vi.fn(async () => ({value: undefined, done: true}));
+      const failingInnerGen: AsyncGenerator<unknown, void, void> = {
+        next: async () => {
+          throw new Error('inner next failed');
+        },
+        return: returnSpy,
+        throw: async (err: unknown) => {
+          throw err;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      const rejectingGenTool = new FunctionTool({
+        name: 'rejectingGenTool',
+        description: 'Wraps resolved async generator with Aclosing.',
+        execute: async () => failingInnerGen,
+      });
+
+      const rejectingIter = rejectingGenTool._callLive({
+        args: {},
+        toolContext: liveToolContext,
+        invocationContext: liveInvocationContext,
+      });
+      await expect(rejectingIter.next()).rejects.toThrow('inner next failed');
+      expect(returnSpy).toHaveBeenCalledTimes(1);
+      expect(returnSpy).toHaveBeenCalledWith(undefined);
+    });
+
+    it('streams plain AsyncIterable values without requiring next/return generator methods', async () => {
+      const liveInvocationContext = new InvocationContext({
+        invocationId: 'inv-live-iterable',
+        agent: new LlmAgent({name: 'liveAgent', model: 'gemini-flash-latest'}),
+        session: createSession({
+          id: 'session-live-iterable',
+          appName: 'testApp',
+          userId: 'testUser',
+        }),
+        pluginManager: new PluginManager(),
+      });
+      const liveToolContext = new Context({
+        invocationContext: liveInvocationContext,
+      });
+
+      const plainAsyncIterable: AsyncIterable<string> = {
+        [Symbol.asyncIterator]() {
+          let index = 0;
+          const items = ['alpha', 'beta'];
+          return {
+            async next() {
+              if (index < items.length) {
+                return {value: items[index++], done: false};
+              }
+              return {value: undefined, done: true};
+            },
+          };
+        },
+      };
+      const iterableTool = new FunctionTool({
+        name: 'plainIterableTool',
+        description: 'Returns a plain AsyncIterable.',
+        execute: () => plainAsyncIterable,
+      });
+
+      const items: unknown[] = [];
+      for await (const item of iterableTool._callLive({
+        args: {},
+        toolContext: liveToolContext,
+        invocationContext: liveInvocationContext,
+      })) {
+        items.push(item);
+      }
+      expect(items).toEqual(['alpha', 'beta']);
     });
   });
 
@@ -2230,6 +2371,34 @@ describe('FunctionTool', () => {
       });
       expect(receivedArgs).toEqual({expectedArg: 'world'});
       expect(receivedArgs).not.toHaveProperty('parameters');
+    });
+
+    it('rethrows invocation cancellation errors without wrapping them in a tool error', async () => {
+      const controller = new AbortController();
+      const abortReason = new DOMException('Cancelled in tool', 'AbortError');
+      const tool = new FunctionTool({
+        name: 'cancellableTool',
+        description: 'Aborts during execution.',
+        execute: async () => {
+          controller.abort(abortReason);
+          throw controller.signal.reason;
+        },
+      });
+      const invocationContext = new InvocationContext({
+        invocationId: 'inv-cancel-func-tool',
+        session: {} as Session,
+        agent: new LlmAgent({
+          name: 'cancelAgent',
+          model: 'gemini-flash-latest',
+        }),
+        pluginManager: new PluginManager(),
+        abortSignal: controller.signal,
+      });
+      const toolContext = new Context({invocationContext});
+
+      await expect(tool.runAsync({args: {}, toolContext})).rejects.toBe(
+        abortReason,
+      );
     });
   });
 });
