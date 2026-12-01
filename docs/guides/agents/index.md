@@ -119,6 +119,12 @@ flowchart LR
    - `LiveRequestQueue` is an async FIFO queue of `LiveRequest` items (`content`, `blob`, `activityStart`, `activityEnd`, `close`) that feeds bidirectional `runLive` sessions and Compositional Function Calling (`runConfig.supportCfc`).
    - `ActiveStreamingTool` pairs a background `Task<void>` and an optional input `LiveRequestQueue` for live streaming tools stored in `invocationContext.activeStreamingTools`.
    - `TranscriptionEntry` records `{role, data}` entries (`Blob` or `Content`) in `invocationContext.transcriptionCache` for speech transcription.
+5. **Structured output alongside tools and toolset prefixing**:
+   - `LlmAgent` allows `outputSchema` alongside `tools` (and reachable `subAgents` if transfer flags are not manually forced, though setting `outputSchema` forces `disallowTransferToParent = true` and `disallowTransferToPeers = true` and logs a warning if `subAgents` or explicit transfer opt-ins are present). On Vertex AI Gemini 2.0+ models (`canUseOutputSchemaWithTools`), `LlmAgent` uses native `responseSchema`; on other models in turn-by-turn runs (`!liveRequestQueue && !runConfig?.supportCfc`), it injects `SetModelResponseTool` (`SET_MODEL_RESPONSE_TOOL_NAME = 'set_model_response'`) and validates structured output before writing `outputKey`.
+   - When resolving `tools`, `LlmAgent` calls `toolset.getToolsWithPrefix(context)` on each `BaseToolset`. When `toolNamePrefix` is set, tool names and `FunctionDeclaration` names are exposed as `${toolNamePrefix}_${tool.name}` without mutating the underlying tool instances. Custom tools, agents, and parameters use `camelCase` or `kebab-case`, whereas ADK built-in framework tools (`set_model_response`, `transfer_to_agent`, `task_completed`, `adk_request_confirmation`, `adk_request_credential`, `adk_request_input`) keep `snake_case` wire names across runtimes.
+6. **Deterministic async-generator cleanup (`Aclosing`) and branch cancellation**:
+   - `BaseAgent` (`runAsync`, `runLive`), `LoopAgent`, `SequentialAgent`, `ParallelAgent`, and `LlmAgent` consume inner `AsyncGenerator` streams through `Aclosing` so early `break`/`return`, consumer errors, or `next()` rejections await `return(undefined)` and finish `invoke_agent` OpenTelemetry spans. Outer `recordAgentInvocation` and `runImpl` delegations keep `yield*` so consumer `generator.throw(err)` errors still reach `onAgentErrorCallback` and span error status.
+   - In `ParallelAgent`, stopping `runAsync` early or throwing from a sub-agent aborts a branch-scoped `AbortController` chained to `context.abortSignal` before closing all sub-agent generators concurrently via `Promise.allSettled`. In-flight siblings waiting on `ctx.abortSignal` unblock immediately, late `Promise.race` rejections produce no unhandled rejections, `isInvocationCancellation(err, ctx.abortSignal)` suppresses `onAgentErrorCallback` on cancelled siblings, and normal completion leaves branch signals unaborted while detaching the parent abort listener.
 
 ## Configuration options
 
@@ -142,28 +148,28 @@ Every agent class accepts the properties defined on `BaseAgentConfig`:
 
 The `LlmAgentConfig` interface extends `BaseAgentConfig` with model, instruction, tool, schema, and callback settings:
 
-| Option                     | Type                            | Default       | Description                                                                                                   |
-| :------------------------- | :------------------------------ | :------------ | :------------------------------------------------------------------------------------------------------------ |
-| `model`                    | `string \| BaseLlm`             | Inherited     | Model name or `BaseLlm` instance. Resolves from the nearest ancestor `LlmAgent` when omitted.                 |
-| `instruction`              | `string \| InstructionProvider` | `''`          | Agent instruction string supporting `{state_key}` interpolation, or a function receiving `ReadonlyContext`.   |
-| `globalInstruction`        | `string \| InstructionProvider` | `''`          | Root-agent instruction prepended to every agent in the tree.                                                  |
-| `tools`                    | `ToolUnion[]`                   | `[]`          | `BaseTool`, `BaseToolset`, or `BaseNode` instances exposed to the model.                                      |
-| `generateContentConfig`    | `GenerateContentConfig`         | `undefined`   | Model generation parameters such as `temperature` and `maxOutputTokens`.                                      |
-| `disallowTransferToParent` | `boolean`                       | `false`       | Prevents the model from transferring control back to `parentAgent`.                                           |
-| `disallowTransferToPeers`  | `boolean`                       | `false`       | Prevents the model from transferring control to sibling agents.                                               |
-| `includeContents`          | `'default' \| 'none'`           | `'default'`   | Controls whether prior conversation history is included in model requests.                                    |
-| `inputSchema`              | `LlmAgentSchema`                | `undefined`   | Zod object or `@google/genai` `Schema` validating input when this agent is invoked as a tool.                 |
-| `outputSchema`             | `LlmAgentSchema`                | `undefined`   | Zod object or `@google/genai` `Schema` enforcing structured JSON output from the model.                       |
-| `outputKey`                | `string`                        | `undefined`   | Session state key where the agent's text response is persisted via `actions.stateDelta`.                      |
-| `codeExecutor`             | `BaseCodeExecutor`              | `undefined`   | Code executor used to run fenced code blocks emitted by the model.                                            |
-| `planner`                  | `BasePlanner`                   | `undefined`   | Planner such as `BuiltInPlanner` or `PlanReActPlanner` applied before and after model calls.                  |
-| `contextCompactors`        | `BaseContextCompactor[]`        | `[]`          | Context compactors evaluated in priority order before `CONTENT_REQUEST_PROCESSOR`.                            |
-| `requestProcessors`        | `BaseLlmRequestProcessor[]`     | Default chain | Ordered request processor pipeline.                                                                           |
-| `responseProcessors`       | `BaseLlmResponseProcessor[]`    | Default chain | Ordered response processor pipeline.                                                                          |
-| `beforeModelCallback`      | `BeforeModelCallback`           | `[]`          | Callback or array of callbacks run before the model call; returning `LlmResponse` skips the model call.       |
-| `afterModelCallback`       | `AfterModelCallback`            | `[]`          | Callback or array of callbacks run after the model call; returning `LlmResponse` replaces the model response. |
-| `beforeToolCallback`       | `BeforeToolCallback`            | `[]`          | Callback or array of callbacks run before tool execution; returning a record skips the tool call.             |
-| `afterToolCallback`        | `AfterToolCallback`             | `[]`          | Callback or array of callbacks run after tool execution; returning a record replaces the tool result.         |
+| Option                     | Type                            | Default       | Description                                                                                                                                                                                                                                        |
+| :------------------------- | :------------------------------ | :------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`                    | `string \| BaseLlm`             | Inherited     | Model name or `BaseLlm` instance. Resolves from the nearest ancestor `LlmAgent` when omitted.                                                                                                                                                      |
+| `instruction`              | `string \| InstructionProvider` | `''`          | Agent instruction string supporting `{state_key}` interpolation, or a function receiving `ReadonlyContext`.                                                                                                                                        |
+| `globalInstruction`        | `string \| InstructionProvider` | `''`          | Root-agent instruction prepended to every agent in the tree.                                                                                                                                                                                       |
+| `tools`                    | `ToolUnion[]`                   | `[]`          | `BaseTool`, `BaseToolset` (resolved via `getToolsWithPrefix(context)` when `toolNamePrefix` is set), or `BaseNode` instances exposed to the model.                                                                                                 |
+| `generateContentConfig`    | `GenerateContentConfig`         | `undefined`   | Model generation parameters such as `temperature` and `maxOutputTokens`.                                                                                                                                                                           |
+| `disallowTransferToParent` | `boolean`                       | `false`       | Prevents the model from transferring control back to `parentAgent`.                                                                                                                                                                                |
+| `disallowTransferToPeers`  | `boolean`                       | `false`       | Prevents the model from transferring control to sibling agents.                                                                                                                                                                                    |
+| `includeContents`          | `'default' \| 'none'`           | `'default'`   | Controls whether prior conversation history is included in model requests.                                                                                                                                                                         |
+| `inputSchema`              | `LlmAgentSchema`                | `undefined`   | Zod object or `@google/genai` `Schema` validating input when this agent is invoked as a tool.                                                                                                                                                      |
+| `outputSchema`             | `LlmAgentSchema`                | `undefined`   | Zod object or `@google/genai` `Schema` enforcing structured JSON output; can coexist with `tools` (native `responseSchema` on Vertex AI Gemini 2.0+, or `SetModelResponseTool` in turn-by-turn runs on other models) and disables agent transfers. |
+| `outputKey`                | `string`                        | `undefined`   | Session state key where the agent's text response is persisted via `actions.stateDelta`.                                                                                                                                                           |
+| `codeExecutor`             | `BaseCodeExecutor`              | `undefined`   | Code executor used to run fenced code blocks emitted by the model.                                                                                                                                                                                 |
+| `planner`                  | `BasePlanner`                   | `undefined`   | Planner such as `BuiltInPlanner` or `PlanReActPlanner` applied before and after model calls.                                                                                                                                                       |
+| `contextCompactors`        | `BaseContextCompactor[]`        | `[]`          | Context compactors evaluated in priority order before `CONTENT_REQUEST_PROCESSOR`.                                                                                                                                                                 |
+| `requestProcessors`        | `BaseLlmRequestProcessor[]`     | Default chain | Ordered request processor pipeline.                                                                                                                                                                                                                |
+| `responseProcessors`       | `BaseLlmResponseProcessor[]`    | Default chain | Ordered response processor pipeline.                                                                                                                                                                                                               |
+| `beforeModelCallback`      | `BeforeModelCallback`           | `[]`          | Callback or array of callbacks run before the model call; returning `LlmResponse` skips the model call.                                                                                                                                            |
+| `afterModelCallback`       | `AfterModelCallback`            | `[]`          | Callback or array of callbacks run after the model call; returning `LlmResponse` replaces the model response.                                                                                                                                      |
+| `beforeToolCallback`       | `BeforeToolCallback`            | `[]`          | Callback or array of callbacks run before tool execution; returning a record skips the tool call.                                                                                                                                                  |
+| `afterToolCallback`        | `AfterToolCallback`             | `[]`          | Callback or array of callbacks run after tool execution; returning a record replaces the tool result.                                                                                                                                              |
 
 Setting `tools`, `systemInstruction`, or `responseSchema` inside `generateContentConfig` throws an error at construction time; configure those on `LlmAgentConfig` directly via `tools`, `instruction`, and `outputSchema`.
 
@@ -335,6 +341,47 @@ export const remoteSpecialist = new RemoteA2AAgent({
 });
 ```
 
+### Combining `outputSchema` with prefixed toolsets
+
+Configure `outputSchema` alongside a `BaseToolset` using `toolNamePrefix`. `LlmAgent` exposes prefixed declarations (`cityGuide_lookupHighlight`) without mutating the underlying tool, and coordinates structured responses via native `responseSchema` on Vertex AI Gemini 2.0+ or `SetModelResponseTool` (`SET_MODEL_RESPONSE_TOOL_NAME`) on other models:
+
+```ts
+import {BaseTool, BaseToolset, FunctionTool, LlmAgent} from '@google/adk';
+import {z} from 'zod';
+
+class CityGuideToolset extends BaseToolset {
+  private readonly highlightTool = new FunctionTool({
+    name: 'lookupHighlight',
+    description: 'Returns a landmark highlight for a city.',
+    parameters: z.object({city: z.string()}),
+    execute: async ({city}) => ({
+      city,
+      highlight: `${city} historic district`,
+    }),
+  });
+
+  constructor() {
+    super({toolNamePrefix: 'cityGuide'});
+  }
+
+  override async getTools(): Promise<BaseTool[]> {
+    return [this.highlightTool];
+  }
+}
+
+export const structuredBriefAgent = new LlmAgent({
+  name: 'structuredBriefAgent',
+  model: 'gemini-flash-latest',
+  instruction: 'Look up the city highlight, then return the structured brief.',
+  tools: [new CityGuideToolset()],
+  outputSchema: z.object({
+    city: z.string(),
+    highlight: z.string(),
+  }),
+  outputKey: 'structuredBrief',
+});
+```
+
 ### Enforcing LLM call budgets with `LlmCallsLimitExceededError`
 
 Set `runConfig.maxLlmCalls` to bound the total number of model calls across the root agent and all sub-agents in an invocation, and match the resulting error with `isLlmCallsLimitExceededError`:
@@ -363,7 +410,7 @@ export function recordModelCallSafely(ctx: InvocationContext): boolean {
 
 ## Related samples
 
-- [samples/agents/](../../../samples/agents/README.md) - Runnable offline sample demonstrating `LlmAgent`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, `LangGraphAgent`, lifecycle callbacks, artifact saving, and `LlmCallsLimitExceededError`.
+- [samples/agents/](../../../samples/agents/README.md) - Runnable offline sample demonstrating `LlmAgent` (`outputSchema` with `BaseToolset.toolNamePrefix`), `SequentialAgent`, `ParallelAgent`, `LoopAgent`, `LangGraphAgent`, lifecycle callbacks, artifact saving, and `LlmCallsLimitExceededError`.
 
 ## Related guides
 
