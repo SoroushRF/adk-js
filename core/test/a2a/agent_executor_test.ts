@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Task, TaskStatusUpdateEvent, TextPart} from '@a2a-js/sdk';
+import {
+  Task,
+  TaskArtifactUpdateEvent,
+  TaskStatusUpdateEvent,
+  TextPart,
+} from '@a2a-js/sdk';
 import {
   ExecutionEventBus,
   RequestContext,
@@ -848,4 +853,75 @@ describe('A2AAgentExecutor', () => {
       );
     });
   });
+
+  it.each(['constructor', 'toString', '__proto__'])(
+    'assigns a string artifactId when event author is %s',
+    async (author) => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'session-id',
+          userId: 'test-user',
+          appName: 'test-app',
+        }),
+      );
+
+      const adkEvents: AdkEvent[] = [
+        createEvent({
+          author,
+          content: {role: 'model', parts: [{text: 'chunk 1'}]},
+          partial: true,
+          actions: createEventActions(),
+        }),
+        createEvent({
+          author,
+          content: {role: 'model', parts: [{text: 'chunk 2'}]},
+          partial: false,
+          actions: createEventActions(),
+        }),
+        createEvent({
+          author,
+          content: {role: 'model', parts: [{text: 'chunk 3'}]},
+          partial: false,
+          actions: createEventActions(),
+        }),
+      ];
+
+      vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: async function* () {
+            for (const event of adkEvents) {
+              yield event;
+            }
+          },
+        } as unknown as Runner;
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+      });
+
+      await executor.execute(createRequestContext(), mockEventBus);
+
+      const artifactEvents = mockEventBus.publish.mock.calls
+        .map(([event]) => event)
+        .filter(
+          (event): event is TaskArtifactUpdateEvent =>
+            event.kind === 'artifact-update',
+        );
+
+      expect(artifactEvents).toHaveLength(3);
+      for (const artifactEvent of artifactEvents) {
+        expect(typeof artifactEvent.artifact.artifactId).toBe('string');
+        expect(artifactEvent.artifact.artifactId.length).toBeGreaterThan(0);
+      }
+      expect(artifactEvents[0].artifact.artifactId).toBe(
+        artifactEvents[1].artifact.artifactId,
+      );
+      expect(artifactEvents[2].artifact.artifactId).not.toBe(
+        artifactEvents[1].artifact.artifactId,
+      );
+    },
+  );
 });

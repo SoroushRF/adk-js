@@ -142,4 +142,27 @@ describe('Phase 2 — Workflow orchestration', () => {
         }),
     ).toThrow(/unreachable/i);
   });
+
+  it('uses a null-prototype object for fan-in outputs so __proto__ cannot mutate prototype', async () => {
+    const protoNode = new FnNode('__proto__', () => ({polluted: true}));
+    const safeNode = new FnNode('safe', () => 'ok');
+    const join = new JoinNode({name: 'join'});
+    const wf = new Workflow({
+      name: 'protoFanWf',
+      edges: [['START', [protoNode, safeNode], join]],
+    });
+
+    const {output} = await driveWorkflow(wf, 'x');
+
+    expect(typeof output).toBe('object');
+    expect(output).not.toBeNull();
+    if (typeof output !== 'object' || output === null) {
+      return;
+    }
+    expect(Object.getPrototypeOf(output)).toBeNull();
+    expect('polluted' in output).toBe(false);
+    expect(Object.hasOwn(output, '__proto__')).toBe(true);
+    expect(Reflect.get(output, '__proto__')).toEqual({polluted: true});
+    expect(Reflect.get(output, 'safe')).toBe('ok');
+  });
 });

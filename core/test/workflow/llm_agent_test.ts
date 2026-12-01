@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {Type} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import {InvocationContext} from '../../src/agents/invocation_context.js';
 import {LlmAgent} from '../../src/agents/llm_agent.js';
@@ -250,5 +251,98 @@ describe('LlmAgent as a node (single_turn)', () => {
     });
     // echo:'what?' contains '?', so route 'q'.
     expect((await driveWorkflow(wf, 'what?')).output).toBe('A:echo:what?');
+  });
+
+  it('does not resolve <Class.field from __proto__> or prototype-polluted predecessor outputs', async () => {
+    const missingProtoProbe = templateProbeAgent(
+      'val=<City.toString from __proto__>',
+    );
+    const missingProtoWf = new Workflow({
+      name: 'missingProtoPredWf',
+      edges: [['START', missingProtoProbe]],
+    });
+    const missingProtoResult = await driveWorkflow(missingProtoWf, undefined);
+    expect(missingProtoResult.output).toBe(
+      'val=<City.toString from __proto__>',
+    );
+
+    const ic = createIc();
+    ic.session.events.push(
+      createEvent({
+        author: '__proto__',
+        invocationId: ic.invocationId,
+        nodeInfo: {path: 'wf.__proto__'},
+        output: {missingNode: {secret: 'pwned'}},
+      }),
+    );
+    const pollutedProbe = templateProbeAgent(
+      'val=<City.secret from missingNode>',
+    );
+    const pollutedWf = new Workflow({
+      name: 'pollutedPredWf',
+      edges: [['START', pollutedProbe]],
+    });
+    const pollutedResult = await driveWorkflow(pollutedWf, undefined, ic);
+    expect(pollutedResult.output).toBe('val=<City.secret from missingNode>');
+  });
+
+  it('writes __proto__ outputKey in task mode without mutating stateDelta prototype', async () => {
+    class FinishTaskLlm extends BaseLlm {
+      constructor() {
+        super({model: 'finish-task-llm'});
+      }
+
+      async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+        yield {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  name: 'finish_task',
+                  args: {polluted: true},
+                },
+              },
+            ],
+          },
+        };
+      }
+
+      async connect(): Promise<BaseLlmConnection> {
+        throw new Error('not implemented');
+      }
+    }
+
+    const taskAgent = new LlmAgent({
+      name: 'taskProtoAgent',
+      model: new FinishTaskLlm(),
+      mode: 'task',
+      outputKey: '__proto__',
+      outputSchema: {
+        type: Type.OBJECT,
+        properties: {polluted: {type: Type.BOOLEAN}},
+      },
+    });
+    const wf = new Workflow({
+      name: 'taskProtoWf',
+      edges: [['START', taskAgent]],
+    });
+
+    const {events} = await driveWorkflow(wf, 'go');
+    const outputEvent = events.find((e) => e.output !== undefined);
+    expect(outputEvent).toBeDefined();
+    if (!outputEvent) {
+      return;
+    }
+    expect([Object.prototype, null]).toContain(
+      Object.getPrototypeOf(outputEvent.actions.stateDelta),
+    );
+    expect('polluted' in outputEvent.actions.stateDelta).toBe(false);
+    expect(Object.hasOwn(outputEvent.actions.stateDelta, '__proto__')).toBe(
+      true,
+    );
+    expect(outputEvent.actions.stateDelta['__proto__']).toEqual({
+      polluted: true,
+    });
   });
 });

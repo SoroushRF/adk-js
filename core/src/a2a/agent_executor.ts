@@ -88,7 +88,7 @@ export interface AgentExecutorConfig {
  * AgentExecutor invokes an ADK agent and translates session events to A2A events.
  */
 export class A2AAgentExecutor implements AgentExecutor {
-  private agentPartialArtifactIdsMap: Record<string, string> = {};
+  private readonly agentPartialArtifactIdsMap = new Map<string, string>();
   private runnerPromise?: Promise<Runner>;
   private warnedUnauthenticatedUserName = false;
 
@@ -271,8 +271,9 @@ export class A2AAgentExecutor implements AgentExecutor {
       return undefined;
     }
 
+    const author = adkEvent.author ?? '';
     const artifactId =
-      this.agentPartialArtifactIdsMap[adkEvent.author!] || randomUUID();
+      this.agentPartialArtifactIdsMap.get(author) ?? randomUUID();
 
     const a2aEvent = createTaskArtifactUpdateEvent({
       taskId: executorContext.requestContext.taskId,
@@ -285,9 +286,9 @@ export class A2AAgentExecutor implements AgentExecutor {
     });
 
     if (adkEvent.partial) {
-      this.agentPartialArtifactIdsMap[adkEvent.author!] = artifactId;
+      this.agentPartialArtifactIdsMap.set(author, artifactId);
     } else {
-      delete this.agentPartialArtifactIdsMap[adkEvent.author!];
+      this.agentPartialArtifactIdsMap.delete(author);
     }
 
     return a2aEvent;
