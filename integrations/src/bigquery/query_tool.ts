@@ -247,7 +247,7 @@ export async function executeSql(
 
     const rawRows = await bqClient.query(queryOptions);
     const rows: Array<Record<string, unknown>> = rawRows.map((row) => {
-      const sanitized: Record<string, unknown> = {};
+      const sanitized: Record<string, unknown> = Object.create(null);
       for (const key of Object.keys(row)) {
         sanitized[key] = toJsonSerializableValue(row[key]);
       }

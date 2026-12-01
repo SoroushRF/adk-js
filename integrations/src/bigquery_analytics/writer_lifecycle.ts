@@ -106,7 +106,10 @@ export class WriterLifecycle {
   }
 
   getDropStats(): DropStats {
-    const totals: DropStats = Object.fromEntries(this.localDropCounts);
+    const totals: DropStats = Object.create(null);
+    for (const [reason, count] of this.localDropCounts) {
+      totals[reason] = count;
+    }
     for (const writer of [this.writer, this.releasing]) {
       for (const [reason, count] of Object.entries(
         writer?.batchProcessor.getDropStats() ?? {},
